@@ -2,8 +2,9 @@
 
 Declarative Python framework that prepares an OpenWrt source tree, custom
 feeds, packages and a seed configuration for a firmware build. This phase
-covers source/feed preparation, config source staging and package validation;
-it does not generate `.config`, run `make defconfig` or run `make -j` yet.
+covers source/feed preparation, archive extraction, config source staging and
+package validation; it does not generate `.config`, run `make defconfig` or
+run `make -j` yet.
 
 ## Requirements
 
@@ -94,6 +95,21 @@ Limitation: the local package directory name must match the core source
 directory basename, otherwise the core source is not filtered and the build
 fails with a duplicate-package error.
 
+## Archive sources
+
+`PackageSourceCode().fetchFromZip(url, dest="...")` downloads an archive and
+extracts it into `dest` (a directory relative to `build_dir`). Supported
+extensions are `.zip`, `.tar`, `.tar.gz`/`.tgz` and `.tar.xz`/`.txz`.
+
+- The archive is downloaded to a temporary directory and extracted there
+  first; the extracted tree is then merged into `dest`. The archive file is
+  not kept. `getDest()` returns `dest`, so the extracted tree can be used as a
+  source package.
+- Extraction rejects absolute member paths, `..` components, link targets
+  escaping `dest`, and device/fifo tar members. The archive's own relative
+  paths are preserved (no top-level directory is stripped).
+- `fetchFromZip` is a historical name; tar archives are supported too.
+
 ## Config source
 
 A recipe can stage a seed configuration in the OpenWrt tree:
@@ -146,6 +162,7 @@ lib/
 ├── build.py                 # BuildCtx, Step, BuildResult
 ├── executor.py              # retries, dry-run, CLI
 ├── package.py               # PackageSourceCode, Package
+├── tools/                   # git, download, copy, patch, archive
 └── openwrt/
     ├── target.py            # OpenWrt target and validation
     ├── package.py           # OpenWrtPackage, FeedPackages
@@ -157,7 +174,6 @@ lib/
 - `.config` generation, `make defconfig`, config validation and diff are not
   implemented; only the config source is staged.
 - Compilation and image collection are not implemented.
-- Zip sources are downloaded but not unpacked.
 - No file lock; do not run two builds against the same `.build/` concurrently.
 - Removing or changing a feed's commit may require deleting
   `.build/src/openwrt/feeds/<feed>`.

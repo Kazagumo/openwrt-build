@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 from typing import Callable, Optional
 
-from lib.build import BuildCtx, BuildResult, Step
+from lib.build import BUILD_SUCCESS, BuildCtx, BuildResult, Step
+from lib.tools.archive import archive_kind, extract_archive
 from lib.tools.copy import copy_tree_overlay, remove_path
 from lib.tools.download import download_file, filename_from_url
 from lib.tools.git import fetch_repo
@@ -214,8 +216,47 @@ class PackageSourceCode:
         *,
         sha256: str = "",
     ) -> "PackageSourceCode":
-        """Download a zip file into dest (not unpacked in this phase)."""
-        return self.fetchUrl(url, dest, sha256=sha256)
+        """Download and extract an archive into dest.
+
+        The format is selected from the URL file name: ``.zip``, ``.tar``,
+        ``.tar.gz``/``.tgz`` and ``.tar.xz``/``.txz`` are supported.  The
+        archive is downloaded to a temporary directory, extracted there after
+        path validation, and the extracted tree is merged into ``dest``.  The
+        archive itself is not kept.  The name is historical; tar archives are
+        supported as well.
+        """
+        dest_rel = _relative_dest(dest)
+        archive_name = _validate_filename(filename_from_url(url))
+        kind = archive_kind(archive_name)
+
+        def do_fetch(ctx: BuildCtx) -> BuildResult:
+            target_dir = _resolve(ctx, dest_rel)
+            with tempfile.TemporaryDirectory(
+                prefix="openwrt-build-archive-"
+            ) as temporary:
+                archive_path = os.path.join(temporary, archive_name)
+                result = download_file(url, archive_path, sha256=sha256)
+                if result.result != BUILD_SUCCESS:
+                    return result
+
+                extracted = os.path.join(temporary, "extracted")
+                result = extract_archive(archive_path, extracted, kind=kind)
+                if result.result != BUILD_SUCCESS:
+                    return result
+
+                try:
+                    os.makedirs(target_dir, exist_ok=True)
+                    copy_tree_overlay(extracted, target_dir)
+                except OSError as exc:
+                    return BuildResult.fatal(
+                        f"cannot merge {archive_name} into {target_dir}: {exc}"
+                    )
+            return BuildResult.success()
+
+        self._add(f"download and extract {url} -> {dest_rel}", do_fetch)
+        if self._dest is None:
+            self._dest = dest_rel
+        return self
 
     def copyFiles(self, source: str, dest: str = "") -> "PackageSourceCode":
         """Copy a local file or directory tree into the build tree."""

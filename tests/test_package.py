@@ -1,11 +1,14 @@
+import io
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
-from lib.build import BuildCtx, BUILD_SUCCESS, BuildResult
+from lib.build import BUILD_FATAL, BuildCtx, BUILD_SUCCESS, BuildResult
 from lib.package import Package, PackageSourceCode
 from lib.tools import download as download_module
 
@@ -23,6 +26,25 @@ class FakeDownloader:
         with open(dest, "wb") as handle:
             handle.write(self.content)
         return subprocess.CompletedProcess([url], 0, "", "")
+
+
+def zip_payload(files: dict[str, str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        for name, content in files.items():
+            bundle.writestr(name, content)
+    return buffer.getvalue()
+
+
+def tar_payload(files: dict[str, str], mode: str = "w:gz") -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode=mode) as bundle:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            bundle.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
 
 
 class PackageSourceCodeTests(unittest.TestCase):
@@ -159,11 +181,65 @@ class PackageSourceCodeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PackageSourceCode().fetchUrl("https://example.com/a%2Fb")
 
-    def test_fetch_from_zip_delegates_to_fetch_url(self):
-        source = PackageSourceCode().fetchFromZip("https://example.com/a.zip")
+    def test_fetch_from_zip_downloads_and_extracts(self):
+        workspace = os.path.join(self.tmp, "work")
+        source = PackageSourceCode().fetchFromZip(
+            "https://example.com/source.zip", dest="pkg"
+        )
         self.assertEqual(len(source.getActions()), 1)
-        self.assertIsNone(source.getDest())
-        self.assertIn("-> ./a.zip", source.getActions()[0].description)
+        self.assertEqual(source.getDest(), "pkg")
+        self.assertIn("-> pkg", source.getActions()[0].description)
+
+        fake = FakeDownloader(
+            zip_payload({"hello.txt": "hello", "sub/nested.txt": "nested"})
+        )
+        with mock.patch.object(
+            download_module, "find_downloader", return_value=fake
+        ):
+            result = source.getActions()[0](BuildCtx(workspace))
+
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        package_dir = os.path.join(workspace, "src", "pkg")
+        self.assertTrue(os.path.isfile(os.path.join(package_dir, "hello.txt")))
+        self.assertTrue(
+            os.path.isfile(os.path.join(package_dir, "sub", "nested.txt"))
+        )
+        self.assertFalse(os.path.exists(os.path.join(package_dir, "source.zip")))
+
+    def test_fetch_from_zip_extracts_tar_gz(self):
+        workspace = os.path.join(self.tmp, "work")
+        source = PackageSourceCode().fetchFromZip(
+            "https://example.com/source.tar.gz"
+        )
+        fake = FakeDownloader(tar_payload({"README": "hi"}))
+        with mock.patch.object(
+            download_module, "find_downloader", return_value=fake
+        ):
+            result = source.getActions()[0](BuildCtx(workspace))
+
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        target = os.path.join(workspace, "src", "README")
+        self.assertTrue(os.path.isfile(target))
+        with open(target, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "hi")
+
+    def test_fetch_from_zip_rejects_unknown_extension(self):
+        with self.assertRaises(ValueError):
+            PackageSourceCode().fetchFromZip("https://example.com/source.rar")
+
+    def test_fetch_from_zip_corrupt_archive_is_fatal(self):
+        workspace = os.path.join(self.tmp, "work")
+        source = PackageSourceCode().fetchFromZip(
+            "https://example.com/source.zip"
+        )
+        fake = FakeDownloader(b"this is not a zip file")
+        with mock.patch.object(
+            download_module, "find_downloader", return_value=fake
+        ):
+            result = source.getActions()[0](BuildCtx(workspace))
+
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("source.zip", result.fail_msg)
 
     def test_action_order(self):
         source = (

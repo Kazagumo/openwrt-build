@@ -165,6 +165,7 @@ openwrt-build/
 │   ├── build.py                     # 结果码、BuildResult、Step、BuildCtx（scoped）
 │   ├── executor.py                  # 执行 + 重试 + argparse
 │   ├── package.py                   # PackageSourceCode、Package
+│   ├── tools/                       # git/download/copy/patch/archive
 │   └── openwrt/
 │       ├── __init__.py              # 导出 OpenWrt、OpenWrtPackage、FeedPackages、Feed、Feeds、PackageIndex
 │       ├── target.py                # OpenWrt
@@ -179,7 +180,7 @@ openwrt-build/
 │   ├── test_openwrt.py
 │   ├── test_executor.py
 │   ├── test_examples.py
-│   └── test_tools_{git,download,copy,patch}.py
+│   └── test_tools_{git,download,copy,patch,archive}.py
 ├── .build/
 │   ├── local-feeds/<name>/          # override 本地包的源目录（src-link 目标）
 │   └── src/openwrt/
@@ -268,7 +269,7 @@ class Package:
 - `fetchFromGit`/`fetchFromGithub` 的 `dest` 省略时按仓库名落盘（与 `git clone <url>` 一致）；其余动作 `dest=""` 仍表示当前 build_dir（归一化为 `.`）。
 - 非空 `dest` 拒绝绝对路径、`..`、前导 `-`。
 - `commit` 优先于 `tag`；ref 为空表示默认分支。
-- `fetchFromZip` 只接受 http/https，本期只下载、不解压；内部委托给 `fetchUrl`。
+- `fetchFromZip` 下载压缩包并按扩展名解压到 `dest`：支持 `.zip`、`.tar`、`.tar.gz`/`.tgz`、`.tar.xz`/`.txz`；先下载到临时目录、校验路径后解压，再把内容合并进 `dest`，压缩包本身不保留；`getDest()` 指向 `dest`。
 - `fetchUrl` 只下载单个文件，不解压；`dest` 为相对 build_dir 的目录（`""` 表示当前 build_dir），本地文件名默认取 URL 最后一段，可用 `filename` 覆盖（只允许单层文件名）。
 - `fetchUrl` 不设置 `getDest()`，避免把文件路径当成源码树目录；config 文件的位置由约定的文件名确定。
 - **无 `description` 参数**；删除 `Package.fetch()`。
@@ -461,6 +462,7 @@ class OpenWrt(Package):
 - `head_commit(repo_dir) -> str | None`。
 
 **`lib/tools/download.py`**：下载器选择、原子下载、可选 sha256。
+**`lib/tools/archive.py`**：按扩展名解压 zip/tar/tar.gz/tar.xz，拒绝绝对路径、`..`、越界链接与设备文件。
 **`lib/tools/copy.py`**：覆盖式合并。
 **`lib/tools/patch.py`**：排序过滤、`is_applied`、冲突 `FATAL`；已验证 `git -C <子目录> apply` 语义。
 
@@ -587,13 +589,13 @@ README 覆盖：
 | 测试文件 | 覆盖点 |
 | --- | --- |
 | `test_build.py` | `BuildCtx` scoped、`Step` scope/children、结果码 |
-| `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压 |
+| `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压；`fetchFromZip` 下载+解压 |
 | `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类 |
 | `test_feeds.py` | `Feed.conf_line`/commit 校验；`write_conf`（多 feed + `src-link`）；`update -a`；`install(feed, [..])` 单命令与 `-f`；`available`/`verify_commits`；索引解析与重名 |
 | `test_openwrt.py` | 动作顺序；config 源类型/非空校验与 `prepare config` scope；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages`：来源严格匹配、重名 FATAL、`package/feeds/openwrt_local` 校验 |
 | `test_executor.py` | scope、children、重试、dry-run、退出码 |
 | `test_examples.py` | 加载 recipe、Step 非空、导入无副作用 |
-| `test_tools_*` | git（本地 bare 仓库）、download、copy、patch；不联网 |
+| `test_tools_*` | git（本地 bare 仓库）、download、copy、patch、archive 解压；不联网 |
 
 - 网络/真实 `prepare-tmpinfo` 测试由 `OPENWRT_BUILD_NETWORK_TEST=1` 开启，默认跳过。
 - `src-link` 集成测试：临时 workspace + 一个本地包目录，断言 `feeds.conf` 行、`feeds install -f` 命令、最终期望来源。
@@ -653,6 +655,7 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 - 普通本地包在 `package/<name>`；override 本地包走 `src-link` 本地 feed，不删除核心源。
 - 任何重名默认 `FATAL`；只有 `override=True` 才通过 `feeds install -f` + `scan.awk` 覆盖。
 - config 源是 `PackageSourceCode`；动作在 OpenWrt 根目录执行，`fetchUrl` 只下载文件、不解压；约定产出 `<openwrt>/defconfig` 或 `.config`。
+- `fetchFromZip` 按扩展名解压 `.zip`/`.tar`/`.tar.gz`/`.tar.xz` 到 `dest`，保留归档内相对路径，不保留压缩包；绝对路径、`..`、越界链接和设备文件视为 `FATAL`。
 
 ### 11.2 待在评审中确认
 
@@ -664,7 +667,7 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 6. **`src` 包与 feed 包互斥**：是否允许“feed 包 + 本地补丁”。
 7. **根目录 `airpi.py` 的去留**：计划迁入 `examples/` 并删除根文件。
 8. **锁定版本**：x86 示例用 `a25fb07…`，AP3000M 用 `19a15f9…`；是否统一。
-9. **zip 是否本期解压**：当前只下载。
+9. **压缩包顶层目录是否剥离**：当前保留归档内路径（例如 GitHub zip 会得到 `<repo>-main/`）；是否需要 `strip_components`。
 10. **并发与锁**：是否需要文件锁防止同一 `.build/` 被两个进程同时写。
 11. **`from_feed` 的返回形态**：当前返回 `FeedPackages` 组对象，作为一个元素放入 `packages`；是否更希望返回可展开的 tuple（recipe 里写 `*OpenWrtPackage.from_feed(...)`）。
 
@@ -711,3 +714,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-23 | 接手方 | 按反馈：`from_feed`/`FeedPackages` 的 `names` 由可变参数改为 `list[str]`，`FeedPackages.names` 保存列表 |
 | 2026-10-23 | 接手方 | 新增 `Feed.local(name, path)`：把本地目录作为 `src-link` feed 导入；`prepare_tmpinfo` 优先使用 `gmake`；本地 feed 示例 `myfeed`/`hello2` 已端到端验证 |
 | 2026-10-24 | 接手方 | 新增 `PackageSourceCode.fetchUrl`（只下载文件，支持 `filename`/`sha256`）与 `OpenWrt.config`；`prepare config` 在 OpenWrt 根目录执行；修复 x86 示例的 `from_feed`/路径引用 |
+| 2026-10-24 | 接手方 | 补全 `fetchFromZip`：按扩展名解压 `.zip`/`.tar`/`.tar.gz`/`.tar.xz` 到 `dest`，新增 `lib/tools/archive.py`（路径/链接安全检查），压缩包不保留 |
