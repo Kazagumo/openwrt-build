@@ -1,0 +1,137 @@
+"""Core primitives shared by the build model and the executor."""
+
+from __future__ import annotations
+
+import os
+from typing import Callable, Iterator, Optional
+
+BUILD_SUCCESS = 0
+BUILD_FAIL_RECOVERABLE = 1      # retry the current step
+BUILD_FAIL_UNRECOVERABLE = 2    # fix the recipe, then rerun the task
+BUILD_FATAL = 3                 # environment/configuration error, abort
+
+
+class BuildResult:
+    """Outcome of a build step plus the step used to retry it."""
+
+    def __init__(
+        self,
+        state: int = BUILD_SUCCESS,
+        retry_step: Optional[Callable[..., "BuildResult"]] = None,
+        fail_msg: str = "",
+    ) -> None:
+        self.result = state
+        self.retry_step = retry_step
+        self.fail_msg = fail_msg
+
+    @classmethod
+    def success(cls) -> "BuildResult":
+        return cls(BUILD_SUCCESS)
+
+    @classmethod
+    def recoverable(cls, fail_msg: str = "") -> "BuildResult":
+        return cls(BUILD_FAIL_RECOVERABLE, fail_msg=fail_msg)
+
+    @classmethod
+    def unrecoverable(cls, fail_msg: str = "") -> "BuildResult":
+        return cls(BUILD_FAIL_UNRECOVERABLE, fail_msg=fail_msg)
+
+    @classmethod
+    def fatal(cls, fail_msg: str = "") -> "BuildResult":
+        return cls(BUILD_FATAL, fail_msg=fail_msg)
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"BuildResult(result={self.result!r}, "
+            f"fail_msg={self.fail_msg!r})"
+        )
+
+
+class Step:
+    """A deferred build action.
+
+    ``scope`` optionally returns the directory the action must run in; the
+    executor creates it and switches ``BuildCtx`` before running ``run`` or
+    the ``children`` steps.  A step either has a ``run`` callable or children,
+    never neither.
+    """
+
+    def __init__(
+        self,
+        description: str,
+        run: Optional[Callable[["BuildCtx"], BuildResult]] = None,
+        *,
+        scope: Optional[Callable[["BuildCtx"], str]] = None,
+        children: tuple["Step", ...] = (),
+    ) -> None:
+        if not description:
+            raise ValueError("step description must not be empty")
+        if run is None and not children:
+            raise ValueError(f"step {description!r} has no action")
+        self.description = description
+        self.run = run
+        self.scope = scope
+        self.children = tuple(children)
+
+    def __call__(self, ctx: "BuildCtx") -> BuildResult:
+        if self.run is None:
+            raise RuntimeError(f"step {self.description!r} is a group step")
+        return self.run(ctx)
+
+
+class BuildCtx:
+    """Execution context: workspace root, current build directory, options."""
+
+    def __init__(
+        self,
+        workspace: str = ".build",
+        *,
+        build_dir: Optional[str] = None,
+        dry_run: bool = False,
+        retries: int = 3,
+    ) -> None:
+        if not workspace:
+            raise ValueError("workspace must not be empty")
+        if retries < 0:
+            raise ValueError("retries must not be negative")
+
+        self._workspace = os.path.abspath(workspace)
+        if build_dir is None:
+            self._build_dir = os.path.join(self._workspace, "src")
+        else:
+            self._build_dir = os.path.abspath(build_dir)
+        self.dry_run = dry_run
+        self.retries = retries
+
+    def getWorkspace(self) -> str:
+        return self._workspace
+
+    def getBuildDir(self) -> str:
+        return self._build_dir
+
+    def scoped(self, build_dir: str) -> "BuildCtx":
+        """Return a new context whose build directory is ``build_dir``."""
+        if not build_dir:
+            raise ValueError("build_dir must not be empty")
+        if not os.path.isabs(build_dir):
+            build_dir = os.path.join(self._build_dir, build_dir)
+        return BuildCtx(
+            self._workspace,
+            build_dir=os.path.abspath(build_dir),
+            dry_run=self.dry_run,
+            retries=self.retries,
+        )
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"BuildCtx(workspace={self._workspace!r}, "
+            f"build_dir={self._build_dir!r}, dry_run={self.dry_run!r})"
+        )
+
+
+def iter_steps(steps: list[Step]) -> Iterator[Step]:
+    """Yield every step, descending into children."""
+    for step in steps:
+        yield step
+        if step.children:
+            yield from iter_steps(list(step.children))

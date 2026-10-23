@@ -1,0 +1,179 @@
+"""OpenWrt software packages: core, feed, and local (src/path) packages."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from typing import Optional
+
+from lib.package import Package, PackageSourceCode
+
+from .feeds import LOCAL_FEED, PackageIndex, _validate_feed_name
+
+_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+
+
+def _validate_package_name(name: str) -> str:
+    if not name or not isinstance(name, str):
+        raise ValueError("package name must not be empty")
+    if not _PACKAGE_NAME_RE.match(name):
+        raise ValueError(f"invalid package name {name!r}")
+    return name
+
+
+@dataclass(frozen=True)
+class PackageResolution:
+    status: str          # local / local-feed / core / feed / collision / missing
+    location: str = ""
+    detail: str = ""
+
+
+class OpenWrtPackage(Package):
+    """A package that must appear in OpenWrt's package index."""
+
+    @classmethod
+    def from_feed(
+        cls,
+        feed: str,
+        *names: str,
+        override: bool = False,
+    ) -> "FeedPackages":
+        return FeedPackages(feed, *names, override=override)
+
+    def __init__(
+        self,
+        name: str,
+        src: Optional[PackageSourceCode] = None,
+        *,
+        feed: Optional[str] = None,
+        path: Optional[str] = None,
+        override: bool = False,
+    ) -> None:
+        if not isinstance(override, bool):
+            raise ValueError("override must be a bool")
+
+        provided = sum(value is not None for value in (src, path, feed))
+        if provided > 1:
+            raise ValueError(
+                f"package {name!r}: src, path and feed are mutually exclusive"
+            )
+
+        if src is not None and not isinstance(src, PackageSourceCode):
+            raise TypeError("src must be a PackageSourceCode")
+        if path is not None:
+            if not path:
+                raise ValueError("path must not be empty")
+            path_abs = os.path.abspath(path)
+            if not os.path.isdir(path_abs):
+                raise ValueError(
+                    f"package {name!r}: path {path_abs!r} is not a directory"
+                )
+            src = PackageSourceCode().copyFiles(source=path_abs, dest="")
+        if feed is not None:
+            feed = _validate_feed_name(feed, allow_local=False)
+
+        if src is not None and not src.getActions():
+            raise ValueError(f"package {name!r}: src has no actions")
+
+        super().__init__(_validate_package_name(name), src)
+
+        self.feed = feed
+        self.path = path
+        self.override = override
+
+        if self.kind == "auto" and override:
+            raise ValueError(
+                f"package {name!r}: override requires src, path or feed"
+            )
+
+    @property
+    def kind(self) -> str:
+        if self.path is not None:
+            return "manual"
+        if self.src is not None:
+            return "source"
+        if self.feed is not None:
+            return "feed"
+        return "auto"
+
+    def is_local(self) -> bool:
+        return self.kind in ("source", "manual")
+
+    def is_local_override(self) -> bool:
+        return self.is_local() and self.override
+
+    def expected_source(self) -> Optional[str]:
+        """Return the Source-Makefile this package must resolve to."""
+        if self.kind == "manual" or self.kind == "source":
+            if self.override:
+                return f"package/feeds/{LOCAL_FEED}/{self.name}/Makefile"
+            return f"package/{self.name}/Makefile"
+        return None
+
+    def resolve(self, index: PackageIndex) -> PackageResolution:
+        if self.is_local():
+            status = "local-feed" if self.override else "local"
+            expected = self.expected_source() or ""
+            return PackageResolution(status, location=expected)
+
+        entries = index.find(self.name)
+        if not entries:
+            return PackageResolution("missing")
+        if len(entries) > 1:
+            return PackageResolution(
+                "collision",
+                detail=", ".join(entry.source_makefile for entry in entries),
+            )
+
+        entry = entries[0]
+        if entry.feed is None:
+            if self.kind == "feed":
+                return PackageResolution("collision", location=entry.source_makefile)
+            return PackageResolution("core", location=entry.source_makefile)
+
+        if self.kind == "feed" and entry.feed != self.feed:
+            return PackageResolution("collision", location=entry.source_makefile)
+        if self.kind not in ("feed", "auto"):
+            return PackageResolution("collision", location=entry.source_makefile)
+        return PackageResolution("feed", location=entry.source_makefile)
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"OpenWrtPackage({self.name!r}, kind={self.kind!r}, "
+            f"feed={self.feed!r}, override={self.override!r})"
+        )
+
+
+class FeedPackages:
+    """A declarative group of packages installed from one feed."""
+
+    def __init__(
+        self,
+        feed: str,
+        *names: str,
+        override: bool = False,
+    ) -> None:
+        self.feed = _validate_feed_name(feed, allow_local=False)
+        if not names:
+            raise ValueError(f"no packages declared for feed {feed!r}")
+        for name in names:
+            _validate_package_name(name)
+        if len(set(names)) != len(names):
+            raise ValueError(f"duplicate package names in feed group {feed!r}")
+        if not isinstance(override, bool):
+            raise ValueError("override must be a bool")
+        self.names = tuple(names)
+        self.override = override
+
+    def expand(self) -> tuple[OpenWrtPackage, ...]:
+        return tuple(
+            OpenWrtPackage(name, feed=self.feed, override=self.override)
+            for name in self.names
+        )
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"FeedPackages({self.feed!r}, {self.names!r}, "
+            f"override={self.override!r})"
+        )

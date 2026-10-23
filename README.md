@@ -1,0 +1,133 @@
+# openwrt-build
+
+Declarative Python framework that prepares an OpenWrt source tree, custom
+feeds and packages for a firmware build. This phase covers source/feed
+preparation and package validation; it does not generate `.config` or run
+`make -j` yet.
+
+## Requirements
+
+- Ubuntu 24.04 x86_64 build machine (the framework also runs on macOS for
+  development and unit tests).
+- Python >= 3.10.
+- `git`, `make`, `perl`, and one of `aria2c`, `wget` or `curl`.
+- Network access to GitHub / OpenWrt feed servers.
+
+## Quick start
+
+```bash
+# Print the plan without creating anything
+python3 examples/x86_64_generic.py --dry-run
+
+# Fetch OpenWrt, update all feeds, install declared packages, validate
+python3 examples/x86_64_generic.py
+```
+
+Run the commands from the repository root: relative `path=` values in recipes
+are resolved against the current directory.
+
+Everything is written under `.build/`:
+
+```text
+.build/
+├── local-feeds/<name>/        # sources of override local packages (src-link feed)
+└── src/openwrt/               # OpenWrt source tree
+    ├── feeds.conf             # generated from the recipe
+    ├── feeds/<feed>/          # all declared feeds are updated
+    ├── package/<name>/        # normal local packages
+    ├── package/feeds/<feed>/  # installed feed packages
+    └── tmp/.packageinfo       # authoritative package index
+```
+
+## Package kinds
+
+| Kind | Declaration | Placement |
+| --- | --- | --- |
+| Generic source package | `Package(name, src=PackageSourceCode()...)` | `.build/src/<dest>` |
+| OpenWrt normal local package | `OpenWrtPackage("hello", path="examples/packages/hello")` | `<openwrt>/package/hello` |
+| OpenWrt override local package | `OpenWrtPackage("hello", path=..., override=True)` | `src-link` local feed, installed as `package/feeds/openwrt_local/hello` |
+| Core package | `OpenWrtPackage("dropbear")` | validated in `tmp/.packageinfo` |
+| Feed package | `OpenWrtPackage("luci", feed="luci")` | installed from that feed, validated in `tmp/.packageinfo` |
+
+Several packages from one feed can be declared in one call:
+
+```python
+OpenWrtPackage.from_feed("luci", "luci", "luci-ssl")
+```
+
+They are installed with a single `./scripts/feeds install -p luci luci luci-ssl`.
+
+## Feeds
+
+```python
+feeds=(
+    Feed("packages", "https://git.openwrt.org/feed/packages.git"),
+    Feed("luci", "https://git.openwrt.org/project/luci.git"),
+    # Feed("luci", "https://git.openwrt.org/project/luci.git", commit="<40-hex>"),
+)
+```
+
+- The recipe declares feeds; `feeds.conf` is generated from it (existing
+  `feeds.conf` / `feeds.conf.default` is preserved when no feeds are declared).
+- **All** declared feeds are updated with `./scripts/feeds update -a`, including
+  feeds not referenced by any package.
+- A feed with `commit=` is written as `url^<commit>`; after update its HEAD is
+  verified against the declared commit.
+- Only declared packages are installed; `feeds install -a` is never used.
+
+## Local override packages
+
+`override=True` on a local package does not delete core sources. Instead the
+package is staged in `.build/local-feeds/<name>`, exposed through a generated
+`src-link openwrt_local` feed, and installed with
+`./scripts/feeds install -f -p openwrt_local <name>`. OpenWrt's `scan.awk`
+filters the core source with the same directory basename.
+
+Limitation: the local package directory name must match the core source
+directory basename, otherwise the core source is not filtered and the build
+fails with a duplicate-package error.
+
+## Validation
+
+After installing feeds and local packages the framework runs
+`make -s prepare-tmpinfo` and reads `tmp/.packageinfo`:
+
+- any duplicate `Package:` name is fatal;
+- a normal local package must resolve to `package/<name>/Makefile`;
+- an override local package must resolve to
+  `package/feeds/openwrt_local/<name>/Makefile`;
+- a feed package must resolve to `package/feeds/<feed>/...`;
+- a bare name must resolve to a core or already installed feed package.
+
+Nothing is overwritten silently; a name collision fails unless the package was
+declared with `override=True`.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests use local git repositories and temporary directories; no network is
+required.
+
+## Layout
+
+```text
+lib/
+├── build.py                 # BuildCtx, Step, BuildResult
+├── executor.py              # retries, dry-run, CLI
+├── package.py               # PackageSourceCode, Package
+└── openwrt/
+    ├── target.py            # OpenWrt target and validation
+    ├── package.py           # OpenWrtPackage, FeedPackages
+    └── feeds.py             # Feed, Feeds, PackageIndex
+```
+
+## Known limitations
+
+- `.config` generation, compilation and image collection are not implemented.
+- Zip sources are downloaded but not unpacked.
+- No file lock; do not run two builds against the same `.build/` concurrently.
+- Removing or changing a feed's commit may require deleting
+  `.build/src/openwrt/feeds/<feed>`.

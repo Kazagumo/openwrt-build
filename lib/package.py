@@ -1,0 +1,237 @@
+"""Declarative source packages: fetch, copy and patch source trees."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from typing import Callable, Optional
+
+from lib.build import BuildCtx, BuildResult, Step
+from lib.tools.copy import copy_tree_overlay, remove_path
+from lib.tools.download import download_file, filename_from_url
+from lib.tools.git import fetch_repo
+from lib.tools.patch import apply_patch_file, is_applied, list_patch_files
+
+GithubBase = "https://github.com"
+
+
+def _relative_dest(dest: str) -> str:
+    """Validate a build-relative destination and return it normalized.
+
+    An empty destination means "the current build directory" and normalizes
+    to ".".  Absolute paths, paths escaping the build directory and paths
+    starting with "-" (which git could mistake for an option) are rejected.
+    """
+    if dest is None:
+        dest = ""
+    if not isinstance(dest, str):
+        raise ValueError(f"dest must be a string, got {type(dest).__name__}")
+
+    if os.path.isabs(dest):
+        raise ValueError(f"dest must be a relative path, got {dest!r}")
+
+    normalized = os.path.normpath(dest) if dest else "."
+    if normalized in (os.pardir, os.curdir):
+        if normalized == os.pardir:
+            raise ValueError(
+                f"dest must stay inside the build directory, got {dest!r}"
+            )
+    if normalized.startswith(os.pardir + os.sep):
+        raise ValueError(
+            f"dest must stay inside the build directory, got {dest!r}"
+        )
+    if normalized.startswith("-"):
+        raise ValueError(f"dest must not start with '-', got {dest!r}")
+    return normalized
+
+
+def _validate_ref(ref: str) -> str:
+    if not ref:
+        return ""
+    if any(ch.isspace() for ch in ref) or ref.startswith("-"):
+        raise ValueError(f"invalid git ref {ref!r}")
+    return ref
+
+
+def _validate_repo_url(url: str) -> str:
+    if not url or not isinstance(url, str):
+        raise ValueError("repository url must not be empty")
+    if any(ch.isspace() for ch in url):
+        raise ValueError(f"invalid repository url {url!r}")
+    return url
+
+
+def _resolve(ctx: BuildCtx, dest: str) -> str:
+    if dest == ".":
+        return ctx.getBuildDir()
+    return os.path.join(ctx.getBuildDir(), dest)
+
+
+class PackageSourceCode:
+    """Builder for a sequence of deferred source preparation actions."""
+
+    def __init__(self) -> None:
+        self.__actions: list[Step] = []
+        self._dest: Optional[str] = None
+
+    def _add(self, description: str, run: Callable[[BuildCtx], BuildResult]) -> None:
+        self.__actions.append(Step(description, run))
+
+    def getActions(self) -> list[Step]:
+        return list(self.__actions)
+
+    def getDest(self) -> Optional[str]:
+        """Return the primary source tree directory, relative to build_dir."""
+        return self._dest
+
+    def fetchFromGit(
+        self,
+        repo_url: str,
+        dest: str = "",
+        *,
+        commit: str = "",
+        tag: str = "",
+    ) -> "PackageSourceCode":
+        """Fetch a git repository at commit (preferred) or tag."""
+        url = _validate_repo_url(repo_url)
+        dest_rel = _relative_dest(dest)
+        ref = _validate_ref(commit or tag)
+
+        def do_fetch(ctx: BuildCtx) -> BuildResult:
+            target = _resolve(ctx, dest_rel)
+            return fetch_repo(url, target, ref)
+
+        self._add(f"git fetch {url} @ {ref or 'HEAD'} -> {dest_rel}", do_fetch)
+        if self._dest is None:
+            self._dest = dest_rel
+        return self
+
+    def fetchFromGithub(
+        self,
+        owner: str,
+        repo: str,
+        dest: str = "",
+        *,
+        rev: str = "",
+    ) -> "PackageSourceCode":
+        owner = owner.strip("/")
+        repo = repo.strip("/")
+        if not owner or not repo:
+            raise ValueError("github owner and repo must not be empty")
+        return self.fetchFromGit(
+            f"{GithubBase}/{owner}/{repo}.git",
+            dest=dest,
+            commit=rev,
+            tag=rev,
+        )
+
+    def fetchFromZip(
+        self,
+        url: str,
+        dest: str = "",
+        *,
+        sha256: str = "",
+    ) -> "PackageSourceCode":
+        """Download a zip file into dest (not unpacked in this phase)."""
+        dest_rel = _relative_dest(dest)
+        filename = filename_from_url(url)
+
+        def do_download(ctx: BuildCtx) -> BuildResult:
+            target_dir = _resolve(ctx, dest_rel)
+            return download_file(url, os.path.join(target_dir, filename), sha256=sha256)
+
+        self._add(f"download {url} -> {dest_rel}/{filename}", do_download)
+        return self
+
+    def copyFiles(self, source: str, dest: str = "") -> "PackageSourceCode":
+        """Copy a local file or directory tree into the build tree."""
+        if not source:
+            raise ValueError("source must not be empty")
+        source_abs = os.path.abspath(source)
+        dest_rel = _relative_dest(dest)
+
+        def do_copy(ctx: BuildCtx) -> BuildResult:
+            target = _resolve(ctx, dest_rel)
+            operation = f"copy {source_abs} into {target}"
+
+            if not os.path.exists(source_abs):
+                return BuildResult.fatal(f"{operation} failed: source does not exist")
+
+            try:
+                if os.path.isdir(source_abs):
+                    if os.path.lexists(target) and not os.path.isdir(target):
+                        remove_path(target)
+                    os.makedirs(target, exist_ok=True)
+                    copy_tree_overlay(source_abs, target)
+                else:
+                    if os.path.isdir(target):
+                        target = os.path.join(target, os.path.basename(source_abs))
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    shutil.copy2(source_abs, target)
+            except OSError as exc:
+                return BuildResult.fatal(f"{operation} failed: {exc}")
+
+            return BuildResult.success()
+
+        self._add(f"copy {source_abs} -> {dest_rel}", do_copy)
+        return self
+
+    def applyPatches(self, patch: str, dest: str = "") -> "PackageSourceCode":
+        """Apply one patch file or a directory of patches to dest."""
+        if not patch:
+            raise ValueError("patch must not be empty")
+        patch_abs = os.path.abspath(patch)
+        dest_rel = _relative_dest(dest)
+
+        def do_apply(ctx: BuildCtx) -> BuildResult:
+            target = _resolve(ctx, dest_rel)
+            operation = f"apply {patch_abs} in {target}"
+
+            if not os.path.exists(patch_abs):
+                return BuildResult.fatal(f"{operation} failed: patch does not exist")
+            if not os.path.isdir(target):
+                return BuildResult.fatal(
+                    f"{operation} failed: destination is not a directory"
+                )
+
+            patch_files = list_patch_files(patch_abs)
+            if not patch_files:
+                return BuildResult.fatal(f"{operation} failed: no patch files found")
+
+            for patch_file in patch_files:
+                name = os.path.basename(patch_file)
+                if is_applied(patch_file, target):
+                    continue
+                error = apply_patch_file(patch_file, target)
+                if error is not None:
+                    return BuildResult.fatal(
+                        f"{operation} failed on {name}: {error}"
+                    )
+            return BuildResult.success()
+
+        self._add(f"apply patches {patch_abs} -> {dest_rel}", do_apply)
+        return self
+
+
+class Package:
+    """A named source package."""
+
+    def __init__(
+        self,
+        name: str,
+        src: Optional[PackageSourceCode] = None,
+        *,
+        depends: tuple[str, ...] = (),
+    ) -> None:
+        if not name or not isinstance(name, str):
+            raise ValueError("package name must not be empty")
+        if src is not None and not isinstance(src, PackageSourceCode):
+            raise TypeError("src must be a PackageSourceCode")
+        self.name = name
+        self.src = src
+        self.depends = tuple(depends)
+
+    def getActions(self) -> list[Step]:
+        if self.src is None:
+            return []
+        return self.src.getActions()

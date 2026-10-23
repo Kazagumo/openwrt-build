@@ -1,0 +1,690 @@
+# openwrt-build 接手与改造计划
+
+> 状态：已实施（2026-10-23）
+> 作者：接手方
+> 日期：2026-10-23
+> 适用范围：本仓库当前阶段（“包描述 + 源码拉取 + feeds 管理”），不含 OpenWrt 编译阶段
+
+---
+
+## 0. 如何使用本文档
+
+- 本文档是本次接手的唯一计划来源，可直接修改。
+- 修改方式建议：改动对应小节，并在 §14 修订记录里补一行；有分歧的条目在 §11 开放问题里标注。
+- 计划获批前不落地代码；获批后按 §9 的顺序实施。
+
+---
+
+## 1. 项目定位与本期目标
+
+### 1.1 项目定位
+
+用 Python 声明式描述一个 OpenWrt 固件构建目标（源码版本、目标板、自定义 feed、要带的包、定制覆盖与补丁），并由一套可重试的执行器把源码、feed 包和本地包可靠地准备到位。当前仓库是通用框架，不是某个具体板子的私有脚本。
+
+### 1.2 本期目标
+
+在 Ubuntu 24.04 x86_64 上，完成 **OpenWrt 源码拉取 + 多 feeds + 软件包声明/落位/校验**：
+
+1. 用 `Package` / `PackageSourceCode` 声明需要落盘的源码（本期主要是 OpenWrt 自身）。
+2. 在 recipe 中声明多个自定义 feed：`Feed(name, url, commit=...)`，生成 `feeds.conf`；**所有声明的 feed 都更新**，未被任何包引用的也更新；声明了 commit 的 feed 必须签出到该提交。
+3. 用 `OpenWrtPackage`（继承 `Package`，`src` 可选）声明 OpenWrt 软件包：
+   - 核心包 / feed 包：不拉源码，通过 `tmp/.packageinfo` 校验；
+   - 本地包：普通包落位到 `package/<name>`；`override=True` 的本地包通过本地产生的 `src-link` feed + `feeds install -f` 落位到 `package/feeds/openwrt_local/<name>`，不删除核心目录；
+   - 声明 `feed=` 的包，最终来源必须严格匹配该 feed。
+4. 用 `lib/openwrt/feeds.py` 管理 feeds，并在 recipe 的 `packages` 参数中提供便捷方法：
+   - `OpenWrtPackage.from_feed(feed, *names, override=False)`：一次声明同一 feed 的多个包，返回 `FeedPackages`，可作为 `packages` 的一个元素；
+   - `Feeds.update()` 一次性更新全部 feed（`scripts/feeds update -a`，包含未被引用的 feed）；
+   - `Feeds.install(feed, packages, override=False)` 一次性执行一条安装命令，多个 feed 循环调用；
+   - 只安装声明的包，不使用 `scripts/feeds install -a`。
+5. 拉取后执行 `make -s prepare-tmpinfo`，以 `tmp/.packageinfo` 为唯一包索引。
+6. 任何重名默认 `FATAL`；只有声明了 `override=True` 的包才允许覆盖，覆盖由 OpenWrt 自身的 `scan.awk`（feed 过滤核心源）保证，不做破坏性删除。
+7. 本地包的 fetch/copy/apply 在**作用域化 `BuildCtx`** 中执行：
+   - 普通本地包：`getBuildDir() == <openwrt>/package/<name>`；
+   - override 本地包：`getBuildDir() == <workspace>/local-feeds/<name>`（src-link 的源目录）。
+8. 提供 dry-run；不执行 `.config`、`make -j`、出镜像。
+9. 用 generic x86_64（OpenWrt `x86/64` Generic）作为测试目标。
+
+> 目录名说明：OpenWrt 源码树中的实际目录是 `package/`（口语中常说 packages），构建系统会递归扫描其中的 Makefile。本计划创建、校验、拷贝都使用 `package/`。
+
+### 1.3 验收标准（Definition of Done）
+
+| # | 验收项 | 判定方式 |
+| --- | --- | --- |
+| 1 | 单元测试全绿，且不依赖网络 | `python3 -m unittest discover -s tests -v` |
+| 2 | dry-run 无副作用 | `python3 examples/x86_64_generic.py --dry-run` 后 `.build/` 不存在 |
+| 3 | 拉取成功且版本正确 | Linux 上执行后 `git -C .build/src/openwrt rev-parse HEAD` 等于锁定 commit |
+| 4 | 幂等 | 同一条命令连续执行两次都成功，第二次明显更快 |
+| 5 | 多 feed 全部更新 | `feeds.conf` 中每个 feed（含未被引用的）都有 checkout；固定 commit 的 HEAD 与声明一致 |
+| 6 | 批量安装 | `OpenWrtPackage.from_feed(...)` 一次声明一组；同一 feed 只触发一次 `feeds install -p <feed> <pkg>...` |
+| 7 | 普通本地包落位 | `.build/src/openwrt/package/hello/Makefile` 存在 |
+| 8 | override 本地包落位 | 走 `src-link` 本地 feed，最终来源为 `package/feeds/openwrt_local/<name>/Makefile` |
+| 9 | feed 来源严格匹配 | `luci` 包来源位于 `package/feeds/luci/` |
+| 10 | 重名即失败 | 未声明 override 的同名包 → FATAL；声明 override 后只剩声明来源 |
+| 11 | 文档与基线 | README 可照做；仓库有首个提交 |
+
+### 1.4 三类“包”的区分（本期核心约定）
+
+| 形态 | 类 | 是否拉源码 | build_dir | 落位 / 校验 |
+| --- | --- | --- | --- | --- |
+| 通用源码包 | `Package` + `PackageSourceCode` | 是 | `.build/src/<dest>` | 通用工作区 |
+| OpenWrt 普通本地包 | `OpenWrtPackage`（`src`/`path`，`override=False`） | 是 | `<openwrt>/package/<name>` | 直接放在 `package/<name>` |
+| OpenWrt override 本地包 | `OpenWrtPackage`（`src`/`path`，`override=True`） | 是 | `<workspace>/local-feeds/<name>` | 经 `src-link` feed 安装到 `package/feeds/openwrt_local/<name>` |
+| OpenWrt 核心/feed 包 | `OpenWrtPackage`（`feed` / 裸名） | 否 | 无 | 只查 `tmp/.packageinfo` |
+
+- `OpenWrtPackage` **继承 `Package`**，`src` 可选；`Package` 没有 `description`。
+- `OpenWrt.packages` 接受 `OpenWrtPackage`、`FeedPackages` 或字符串（字符串是 `OpenWrtPackage(name)` 的语法糖）。
+- 覆盖是显式行为：`override=True` 才允许同名覆盖；默认任何重名都 `FATAL`。
+- 同一 feed 的多个包用 `OpenWrtPackage.from_feed("luci", "luci", "luci-ssl")` 一次声明；它返回 `FeedPackages`，执行时展开并按 feed 合并为一次 install。
+
+---
+
+## 2. 现状审计（已核实）
+
+### 2.1 版本库状态
+
+- 仓库 `git init` 之后**没有任何提交**，`git status` 全部 untracked。
+- `.gitignore` 只有一行 `./openwrt`，不是合法的忽略规则：`git check-ignore -v openwrt __pycache__` 返回非零，确认两者都未被忽略。
+- 根目录 `openwrt/` 是手工 shallow clone（HEAD `a25fb07`，`grafted`），不是工具产物；体积约 164MB，`.git` 16MB。
+- `__pycache__/`、`lib/__pycache__/`、`lib/tools/__pycache__/` 均存在且未被忽略。
+
+### 2.2 代码状态
+
+| 文件 | 现状 | 问题 |
+| --- | --- | --- |
+| `lib/build.py` | 只有结果码、`BuildResult`、`BuildCtx` 三个类型 | `BuildCtx.__build_dir` 从未赋值，`getBuildDir()` 必抛 `AttributeError`；没有执行器、没有日志、没有作用域概念 |
+| `lib/package.py` | `PackageSourceCode` 用闭包实现 git/zip/copy/patch 四类动作 | 动作是裸 callable，无法描述、无法 dry-run；`Package.__init__` 是空实现；`Package.fetch()` 是临时执行器；`dest` 必填；有 `description` 参数但无实际用途 |
+| `openwrt.py` | `OpenWrt(Package)` | 不调用父类构造；`name` 拼写为 `Openwrt`；`packages` 参数存了但从未使用；没有 `OpenWrtPackage`/`Feeds`/`Feed` |
+| `airpi.py` | 声明 AP3000M 的 recipe | 引用不存在的 `Vendor/`、`Patches/`；目标路径 `op/packages/vendor` 不存在；`fetchFromGithub` 参数顺序不自然 |
+| `lib/tools/*.py` | git / download / copy / patch 的底层封装 | 可用，但错误分类散落在闭包里，无法单独测试；clone 非原子；补丁不可重复应用 |
+
+### 2.3 环境与 OpenWrt 事实
+
+- 开发机：macOS arm64（Darwin 27.0），Python 3.14；未安装 Docker/Podman；本机只做开发与单测，完整流程在 Ubuntu 24.04 构建机验收。
+- 本机 `openwrt/` 是 shallow clone（HEAD `a25fb07`），已包含 `airpi,ap3000m` 设备定义；锁定版本 `19a15f9…` 在该 clone 中不存在，工具必须自行拉取。
+- 本机 `openwrt/tmp/.packageinfo` 已存在（macOS 缓存），包含 3219 个 `Package:` 条目；当前内核树无重复名称。
+- OpenWrt 用 `find -L package -name Makefile` 递归发现包（`include/scan.mk`），`package/<name>/Makefile` 一层布局可被扫描。
+- `make -s prepare-tmpinfo` 会重新扫描 `package/`（含 `package/feeds/`），生成 `tmp/.packageinfo`；核心包、本地包、已安装 feed 包的统一索引在这里。
+- `scripts/feeds install` 内部会先执行 `make -s prepare-tmpinfo OPENWRT_BUILD=`；安装后再跑一次显式 `prepare-tmpinfo` 才能反映新 symlink。
+- `feeds.conf` 支持 `src-git <name> <url>^<commit>`：脚本会解析 `^`，用 shallow clone + fetch + checkout 固定提交；后续 update 会跳过已固定的 feed。也支持 `src-link <name> <path>`，用于把本地目录作为 feed。
+- `scripts/feeds install -f` 会覆盖核心包：它把 feed 源以 symlink 放进 `package/feeds/<feed>/`，`include/scan.awk` 按源目录 basename 过滤掉同名核心源并写入 `Override:`；不使用 `-f` 时脚本只警告并跳过。
+- `include/scan.awk` 的过滤依据是**源目录的 basename**：本地 override 包目录名必须与核心源目录名一致，才能自动过滤。
+- `feeds.conf` 不存在时，`scripts/feeds` 自动回退到 `feeds.conf.default`。
+- 本机 `feeds/` 目前只有 `base -> ../package`；`package/feeds/` 不存在，尚未安装过 feed 包。
+
+---
+
+## 3. 范围边界
+
+### 3.1 本期实现（In Scope）
+
+- 源码声明模型：`Package` / `PackageSourceCode`。
+- 自定义 feed 声明：`Feed(name, url, commit=...)`；生成 `feeds.conf`；所有 feed 全量更新；commit 固定与校验。
+- OpenWrt 软件包声明：`OpenWrtPackage(Package)`，`src` 可选，新增 `override`。
+- recipe 便捷声明：`OpenWrtPackage.from_feed(feed, *names, override=False) -> FeedPackages`，作为 `packages` 的一个元素携带同一 feed 的多个包。
+- feeds 管理（`lib/openwrt/feeds.py`）：
+  - 写 `feeds.conf`（声明的 git feed + 本地 `src-link` feed）；
+  - `scripts/feeds update -a`（包含未被引用的 feed）；
+  - `install(feed, packages, override=False)`：一次调用安装同一 feed 的多个包；
+  - 解析 `feeds/<feed>.index` 与 `tmp/.packageinfo`。
+- 本地包两种落位：
+  - 普通：`<openwrt>/package/<name>`；
+  - override：`<workspace>/local-feeds/<name>` + `src-link openwrt_local` + `feeds install -f -p openwrt_local`。
+- 作用域化执行：本地包在对应 build_dir 中执行 fetch/copy/apply。
+- `make -s prepare-tmpinfo` 作为包索引生成步骤。
+- 重名校验：任何 `Package:` 重名 → `FATAL`；只有 `override=True` 的包允许通过 feed 覆盖机制消除冲突。
+- 执行器：重试、dry-run、日志、退出码。
+- 测试、README、首个基线提交。
+
+### 3.2 本期不做（Out of Scope）
+
+- `.config` / `defconfig` 生成、校验、diff。
+- `make -j`、工具链编译、镜像生成、产物收集。
+- CI（GitHub Actions）、制品上传、发布。
+- AP3000M 的 Vendor/Patches 实际内容。
+- 非 git feed（svn/hg/bzr 等）；本地 feed 仅用 `src-link`。
+- 包依赖图求解（依赖交给 OpenWrt / `scripts/feeds` 处理）。
+
+---
+
+## 4. 目录结构与数据流
+
+### 4.1 目标结构
+
+```text
+openwrt-build/
+├── PLAN.md
+├── README.md
+├── .gitignore
+├── examples/
+│   ├── x86_64_generic.py
+│   ├── airpi_ap3000m.py
+│   └── packages/hello/Makefile
+├── lib/
+│   ├── __init__.py
+│   ├── build.py                     # 结果码、BuildResult、Step、BuildCtx（scoped）
+│   ├── executor.py                  # 执行 + 重试 + argparse
+│   ├── package.py                   # PackageSourceCode、Package
+│   └── openwrt/
+│       ├── __init__.py              # 导出 OpenWrt、OpenWrtPackage、FeedPackages、Feed、Feeds、PackageIndex
+│       ├── target.py                # OpenWrt
+│       ├── package.py               # OpenWrtPackage
+│       └── feeds.py                 # Feed、Feeds、PackageIndex、PackageEntry
+├── tests/
+│   ├── __init__.py
+│   ├── test_build.py
+│   ├── test_package.py
+│   ├── test_openwrt_package.py
+│   ├── test_feeds.py
+│   ├── test_openwrt.py
+│   ├── test_executor.py
+│   ├── test_examples.py
+│   └── test_tools_{git,download,copy,patch}.py
+├── .build/
+│   ├── local-feeds/<name>/          # override 本地包的源目录（src-link 目标）
+│   └── src/openwrt/
+│       ├── feeds.conf               # 由 recipe 生成
+│       ├── feeds/<feed>/            # 全量 update 的 checkout / src-link
+│       ├── package/<name>/          # 普通本地包
+│       ├── package/feeds/<feed>/    # feeds install 的 symlink
+│       └── tmp/.packageinfo
+└── openwrt/                         # 现有参考 checkout，忽略
+```
+
+### 4.2 数据流
+
+```text
+recipe
+  └─ OpenWrt(src=..., feeds=(Feed(...),), packages=(OpenWrtPackage|str, ...))
+       └─ getActions()：
+            1. 源码 fetch/copy/patch
+            2. 目标布局校验
+            3. override 本地包落位到 <workspace>/local-feeds/<name>
+            4. 写 feeds.conf（git feeds + src-link openwrt_local）
+            5. feeds update -a（全部 feed，含未引用）
+            6. 校验固定 commit
+            7. feeds install（按 feed 批量；override 批次加 -f）
+            8. feeds install -f -p openwrt_local（本地 override 包）
+            9. 普通本地包落位到 package/<name>
+           10. make -s prepare-tmpinfo
+           11. 校验 .packageinfo（重名/来源/严格 feed 匹配）
+                 └─ executor：scope 进目录、叶子重试、dry-run 零副作用
+```
+
+---
+
+## 5. 详细设计
+
+### 5.1 模型层：`lib/build.py`
+
+```python
+BUILD_SUCCESS = 0
+BUILD_FAIL_RECOVERABLE = 1
+BUILD_FAIL_UNRECOVERABLE = 2
+BUILD_FATAL = 3
+
+class Step:
+    description: str
+    run: Callable[[BuildCtx], BuildResult] | None
+    scope: Callable[[BuildCtx], str] | None
+    children: tuple["Step", ...]
+
+class BuildResult:
+    result: int
+    fail_msg: str
+    retry_step: Step | None
+
+class BuildCtx:
+    def __init__(self, workspace: str = ".build", *,
+                 build_dir: str | None = None,
+                 dry_run: bool = False, retries: int = 3)
+    def getWorkspace(self) -> str
+    def getBuildDir(self) -> str           # 默认 <workspace>/src
+    def scoped(self, build_dir: str) -> "BuildCtx"
+```
+
+- `getBuildDir()` 是 fetch/copy/apply 落盘的唯一依据；本地包/本地 feed 通过 `scoped()` 定位。
+- `Step.scope` 由执行器统一 `makedirs` + 切换；`Step.children` 让多步动作成组出现。
+
+### 5.2 通用源码包：`lib/package.py`
+
+```python
+class PackageSourceCode:
+    def fetchFromGit(self, repo_url: str, dest: str = "", *, commit: str = "", tag: str = "") -> "PackageSourceCode"
+    def fetchFromGithub(self, owner: str, repo: str, dest: str = "", *, rev: str = "") -> "PackageSourceCode"
+    def fetchFromZip(self, url: str, dest: str = "", *, sha256: str = "") -> "PackageSourceCode"
+    def copyFiles(self, source: str, dest: str = "") -> "PackageSourceCode"
+    def applyPatches(self, patch: str, dest: str = "") -> "PackageSourceCode"
+    def getActions(self) -> list[Step]
+    def getDest(self) -> str | None
+
+class Package:
+    def __init__(self, name: str, src: PackageSourceCode | None = None,
+                 *, depends: tuple[str, ...] = ())
+    def getActions(self) -> list[Step]
+```
+
+- `dest=""` 表示当前 build_dir（归一化为 `.`）。
+- 非空 `dest` 拒绝绝对路径、`..`、前导 `-`。
+- `commit` 优先于 `tag`；ref 为空表示默认分支。
+- `fetchFromZip` 只接受 http/https，本期只下载、不解压。
+- **无 `description` 参数**；删除 `Package.fetch()`。
+
+### 5.3 OpenWrt 软件包：`lib/openwrt/package.py`
+
+```python
+class PackageResolution:
+    status: str          # "local" | "local-feed" | "core" | "feed" | "collision" | "missing"
+    location: str = ""
+    detail: str = ""
+
+class FeedPackages:
+    def __init__(self, feed: str, *names: str, override: bool = False)
+    def expand(self) -> tuple[OpenWrtPackage, ...]
+
+class OpenWrtPackage(Package):
+    @classmethod
+    def from_feed(cls, feed: str, *names: str, override: bool = False) -> FeedPackages
+    def __init__(self, name: str, src: PackageSourceCode | None = None, *,
+                 feed: str | None = None, path: str | None = None,
+                 override: bool = False)
+    kind: str            # "source" | "manual" | "feed" | "auto"
+    def is_local(self) -> bool
+    def is_local_override(self) -> bool
+    def expected_source(self) -> str | None
+    def resolve(self, index: "PackageIndex") -> PackageResolution
+```
+
+- `FeedPackages` 只是同一 feed 多个包的声明组；`expand()` 产出等价的 `OpenWrtPackage` 列表。
+- `from_feed(feed, *names, override=False)` 校验 feed/名称非空、names 非空且内部不重复，否则 `ValueError`。
+- `OpenWrt.packages` 接受 `OpenWrtPackage | FeedPackages | str`；执行前统一展开为 `OpenWrtPackage`。
+
+- 四种形态：`src`、`path`、`feed`、裸名（auto）；`src`/`path`/`feed` 至多一个。
+- `override=True` 只允许用于 `source` / `manual` / `feed`；`auto + override` → `ValueError`。
+- 普通本地包（`override=False`）：落位 `<openwrt>/package/<name>`，期望来源 `package/<name>/Makefile`。
+- override 本地包（`override=True`）：源目录 `<workspace>/local-feeds/<name>`，经 `src-link` 本地 feed 安装，期望来源 `package/feeds/openwrt_local/<name>/Makefile`。
+- feed 包（`override` 可 true/false）：期望来源位于 `package/feeds/<feed>/`。
+- 裸名（auto）：必须在最终 `.packageinfo` 中存在；可为核心包或已安装 feed 包；缺失 → `FATAL`（提示显式 `feed=`）。
+- `resolve(index)` 只做分类；严格的来源前缀校验在 `OpenWrt.validate_packages` 中完成。
+
+### 5.4 feeds 管理：`lib/openwrt/feeds.py`
+
+```python
+LOCAL_FEED = "openwrt_local"          # 保留名，禁止在 Feed 中重复
+
+class Feed:
+    def __init__(self, name: str, url: str, *, commit: str = "", type: str = "src-git")
+    def conf_line(self) -> str        # src-git <name> <url>^<commit>
+
+class PackageEntry:
+    name: str
+    source_makefile: str
+    feed: str | None
+    @property
+    def is_core(self) -> bool: ...
+
+class PackageIndex:
+    entries: dict[str, tuple[PackageEntry, ...]]
+    @classmethod
+    def load(cls, path: str) -> "PackageIndex"
+    def find(self, name: str) -> tuple[PackageEntry, ...]
+    def duplicates(self) -> dict[str, tuple[PackageEntry, ...]]
+
+class Feeds:
+    def __init__(self, openwrt_root: str, workspace: str,
+                 declared: tuple[Feed, ...] = ())
+    def write_conf(self, local_feed_dir: str | None = None) -> BuildResult
+    def configured_feeds(self) -> dict[str, str]
+    def update(self) -> BuildResult                 # scripts/feeds update -a
+    def verify_commits(self) -> BuildResult
+    def available(self, feed: str) -> PackageIndex
+    def install(self, feed: str, packages: Sequence[str], *,
+                override: bool = False) -> BuildResult
+    def prepare_tmpinfo(self) -> BuildResult
+    def packageinfo(self) -> PackageIndex
+```
+
+#### 自定义 feed 与 `feeds.conf`
+
+- recipe 通过 `OpenWrt(feeds=(Feed(...), ...))` 声明；多个 feed 按声明顺序写入。
+- 声明列表非空时覆盖写 `<openwrt>/feeds.conf`；为空时保留现有 `feeds.conf`（不存在则用 `feeds.conf.default`）。
+- 有 override 本地包时，追加：
+  ```
+  src-link openwrt_local <workspace>/local-feeds
+  ```
+  - 路径必须是绝对路径且不含空白（`feeds.conf` 以空白分隔字段）。
+  - `LOCAL_FEED = "openwrt_local"` 为保留名；`Feed` 不得使用它。
+- `commit` 必须是 7–40 位十六进制，仅允许 `src-git`，写成 `<url>^<commit>`。
+- 写入后执行 `scripts/feeds update -a`：
+  - **所有** feed 都更新，包括没有任何包引用的 feed；
+  - `src-link` feed 由脚本建立 symlink 并生成索引。
+- `verify_commits()`：解析最终 `feeds.conf`，对带 `^<sha>` 的 feed 用 `git -C feeds/<name> rev-parse HEAD` 校验；不一致 `FATAL`。
+
+#### 一次性安装同一 feed 的多个包
+
+```python
+feeds.install("luci", ["luci", "luci-ssl"])
+feeds.install("packages", ["curl", "wget-ssl"])
+feeds.install("openwrt_local", ["dropbear"], override=True)
+```
+
+- 每个调用只执行一条命令：`./scripts/feeds install [-f] -p <feed> <pkg>...`。
+- recipe 侧用 `OpenWrtPackage.from_feed("luci", "luci", "luci-ssl")` 声明；`OpenWrt` 展开后按 feed 合并成上述一次调用。
+- 调用前用 `available(feed)` 解析 `feeds/<feed>.index`，逐个确认包存在；同名多条 → `FATAL`。
+- 不使用 `scripts/feeds install -a`；只有 `override=True` 的批次加 `-f`。
+- 多个 feed 由 `OpenWrt` 循环调用；同一 feed 的普通批次与 override 批次各一次。
+
+#### 索引
+
+- `packageinfo()` 解析 `tmp/.packageinfo`；`available()` 解析 `feeds/<feed>.index`。
+- `PackageIndex.load()` 用 `Source-Makefile:` / `Package:` 状态机；`feed` 由 `package/feeds/<feed>/...` 或 `feeds/<feed>/...` 推导。
+- `duplicates()` 返回所有重名；调用方视为 `FATAL`。
+
+### 5.5 OpenWrt 目标：`lib/openwrt/target.py`
+
+```python
+class OpenWrt(Package):
+    def __init__(self, src: PackageSourceCode, *,
+                 target: str = "x86", subtarget: str = "64",
+                 profile: str = "Generic",
+                 feeds: tuple[Feed, ...] = (),
+                 packages: tuple[OpenWrtPackage | FeedPackages | str, ...] = ())
+    def getActions(self) -> list[Step]
+    def feed_packages(self) -> tuple[OpenWrtPackage, ...]
+    def local_packages(self) -> tuple[OpenWrtPackage, ...]
+    def local_override_packages(self) -> tuple[OpenWrtPackage, ...]
+```
+
+- 调用 `super().__init__("openwrt", src)`。
+- `packages` 接受 `OpenWrtPackage`、`FeedPackages`、`str`；`str` → auto；`FeedPackages` 展开为多个 feed/override 相同的 `OpenWrtPackage`。
+- 声明期校验：名称、feed 存在性、互斥、override 合法性、展开后重复声明。
+- feeds install 按 `(feed, override)` 分组：同一组只调用一次 `Feeds.install(feed, names, override=...)`；`from_feed` 声明的组天然落入同一组。
+- `getActions()` 顺序：
+  1. **源码 Step**（`.build/src/openwrt`）；
+  2. **布局校验 Step**；
+  3. **override 本地包 Step**：每个包 scoped 到 `<workspace>/local-feeds/<name>`，执行 fetch/copy/apply；
+  4. **写 feeds.conf Step**（声明的 git feeds + `src-link openwrt_local`）；
+  5. **feeds update -a Step**；
+  6. **commit 校验 Step**；
+  7. **feeds install Step**：按 feed 分组，每组一次调用；override 批次 `-f`；
+  8. **本地 override 安装 Step**：`install(LOCAL_FEED, names, override=True)`；
+  9. **普通本地包 Step**：scoped 到 `<openwrt>/package/<name>`；
+  10. **`make -s prepare-tmpinfo` Step**；
+  11. **包校验 Step**。
+- 只有存在 feed 包 / override 本地包 / 声明的 feed 时才执行写配置与 update；纯核心+普通本地包可跳过 feeds。
+- `feeds.conf` 写入位置在 OpenWrt 树内，随 `.build/` 一起丢弃。
+
+### 5.6 校验（`OpenWrt.validate_packages`）
+
+输入：OpenWrt 根目录、声明包列表。
+
+1. `index = Feeds(...).packageinfo()`；缺失/空 → `FATAL`。
+2. `dups = index.duplicates()`：任何重名 → `FATAL`，列出每个冲突的 `Source-Makefile`。
+   - 覆盖通过 `feeds install -f` + `scan.awk` 在索引生成前完成；这里不再做删除式清理。
+3. 逐个声明包：
+   - 普通本地包：恰好 1 条，`Source-Makefile == package/<name>/Makefile`。
+   - override 本地包：恰好 1 条，`Source-Makefile == package/feeds/openwrt_local/<name>/Makefile`。
+   - feed 包：恰好 1 条，`Source-Makefile` 以 `package/feeds/<feed>/` 开头。
+   - auto：恰好 1 条，来源为 `package/` 或 `package/feeds/<feed>/`。
+   - 不满足 → `FATAL`，消息包含实际 `Source-Makefile` 与期望。
+4. 打印每个包的状态与来源。
+
+覆盖限制：
+
+- `scan.awk` 按源目录 basename 过滤核心；本地 override 包的目录名（= `name`）必须与核心源目录 basename 一致。
+- 若核心包由多包 Makefile 定义且目录名不同，覆盖会留下重名 → `FATAL`；用户需把本地包目录命名为核心源目录名。
+- 不删除任何核心源；失败的 override 不会破坏树。
+
+### 5.7 工具层（全部返回 `BuildResult`）
+
+**`lib/tools/git.py`**
+
+- 保留 `run_git` / `git_error_detail`。
+- `fetch_repo(url, dest, ref) -> BuildResult`：origin 校验、空目录清理、`.partial` 原子落位；网络失败 `RECOVERABLE`，ref 不存在 `UNRECOVERABLE`，缺 git `FATAL`。
+- `is_tracked(repo_root, relative_path) -> bool`。
+- `head_commit(repo_dir) -> str | None`。
+
+**`lib/tools/download.py`**：下载器选择、原子下载、可选 sha256。
+**`lib/tools/copy.py`**：覆盖式合并。
+**`lib/tools/patch.py`**：排序过滤、`is_applied`、冲突 `FATAL`；已验证 `git -C <子目录> apply` 语义。
+
+### 5.8 执行器：`lib/executor.py`
+
+```python
+def execute_steps(steps, ctx) -> BuildResult
+def execute(buildable, ctx) -> int
+def main(buildable, argv=None) -> int
+```
+
+- `scope`：解析绝对路径 → 实跑 `makedirs` → `ctx.scoped()`。
+- `children`：递归；叶子 `RECOVERABLE` 重试至多 `ctx.retries` 次。
+- dry-run 递归打印，不建目录、不跑子进程；退出码 0/1/2/3。
+- 本地包 Step 进入后断言 `getBuildDir()` 等于预期目录，不符 `FATAL`。
+
+### 5.9 示例 recipe
+
+**`examples/x86_64_generic.py`**
+
+```python
+from lib.executor import main
+from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
+from lib.package import PackageSourceCode
+
+OPENWRT_REV = "a25fb079b1463cd5d7d69c6d9a1c28d873291ebb"
+
+firmware = OpenWrt(
+    src=PackageSourceCode().fetchFromGithub(
+        owner="openwrt", repo="openwrt", dest="openwrt", rev=OPENWRT_REV),
+    target="x86",
+    subtarget="64",
+    profile="Generic",
+    feeds=(
+        Feed("packages", "https://git.openwrt.org/feed/packages.git"),  # 未被引用也更新
+        Feed("luci", "https://git.openwrt.org/project/luci.git"),
+        # Feed("luci", "https://git.openwrt.org/project/luci.git", commit="<40-hex>"),
+    ),
+    packages=(
+        OpenWrtPackage("dropbear"),
+        OpenWrtPackage.from_feed("luci", "luci", "luci-ssl"),
+        OpenWrtPackage("hello", path="examples/packages/hello"),
+        # OpenWrtPackage("dropbear", path="examples/packages/dropbear", override=True),
+        # OpenWrtPackage.from_feed("luci", "luci", "luci-ssl", override=True),
+    ),
+)
+
+if __name__ == "__main__":
+    raise SystemExit(main(firmware))
+```
+
+- `packages` feed 未被任何包引用，但仍会被 `feeds update -a` 更新。
+- 同一 feed 的 `luci`/`luci-ssl` 用 `from_feed` 一次声明，执行时仍是一次 `feeds install -p luci ...`。
+- `hello` 验证普通本地包落位。
+- 注释中的 `dropbear` 本地包演示 override：走 `src-link` 本地 feed，最终来源 `package/feeds/openwrt_local/dropbear/`。
+
+### 5.10 仓库卫生与文档
+
+`.gitignore`：`__pycache__/`、`*.py[cod]`、`.build/`、`openwrt/`、`.venv/`、`*.log`、`.DS_Store`。
+
+README 覆盖：
+
+- 三类包；普通本地包 vs override 本地包的落位差异。
+- 多 feed 声明、`feeds.conf` 生成、全量 update、commit 固定。
+- 批量 install API 与示例。
+- 重名/override 的限制（源目录 basename）。
+- Ubuntu 前置、dry-run、`.packageinfo` 查看、清理 `.build/`。
+- 已知限制与后续阶段。
+
+---
+
+## 6. 公开 API 与兼容性
+
+| 旧 API | 新 API |
+| --- | --- |
+| `Package(src)` | `Package(name, src=None, *, depends)`（无 `description`） |
+| `OpenWrt(src, packages)` | `OpenWrt(src, *, target, subtarget, profile, feeds, packages)` |
+| — | `Feed(name, url, *, commit="", type="src-git")` |
+| — | `OpenWrtPackage.from_feed(feed, *names, override=False) -> FeedPackages` |
+| — | `OpenWrtPackage(name, src=None, *, feed=None, path=None, override=False)` |
+| — | `Feeds.install(feed, packages, *, override=False)` |
+| `packages=[Package | str]` | `packages=[OpenWrtPackage | FeedPackages | str]` |
+| `fetchFromGithub(owner, dest, repo, rev)` | `fetchFromGithub(owner, repo, dest="", *, rev)` |
+| `getActions() -> list[Callable]` | `getActions() -> list[Step]` |
+| `BuildCtx(未实现)` | `BuildCtx(workspace=".build", *, build_dir=None, dry_run=False, retries=3)` |
+| `Package.fetch(ctx, retries)` | `lib.executor.execute(buildable, ctx)` |
+
+根目录 `openwrt.py` 删除，模块移入 `lib/openwrt/`；`airpi.py` 删除（迁入 `examples/`）。
+
+---
+
+## 7. 失败模式与幂等
+
+| 场景 | 分类 | 行为 |
+| --- | --- | --- |
+| 缺 git / 下载器 / make / perl | `FATAL` | 退出 3，提示安装 |
+| clone/fetch 网络失败 | `RECOVERABLE` | 重试 ≤3 次 |
+| feed commit 与声明不符 | `FATAL` | 打印 HEAD 与期望 commit |
+| `src-link` 路径含空白 | `ValueError` | 声明期失败（feeds.conf 限制） |
+| feed 名与 `openwrt_local` 冲突 | `ValueError` | 保留名 |
+| feed 包不在 feed 索引中 | `FATAL` | 提示包名/feed 名 |
+| feed 包来源不是声明 feed | `FATAL` | 打印实际 Source-Makefile |
+| 普通本地包目标被跟踪 | `FATAL` | 核心包路径冲突 |
+| `.packageinfo` 重名 | `FATAL` | 列出所有来源；override 需靠 feed 覆盖机制 |
+| override 后仍重名（basename 不一致） | `FATAL` | 提示把本地包目录命名为核心源目录名 |
+| 本地包未出现在 `.packageinfo` | `FATAL` | Makefile 未定义该包名 |
+| `prepare-tmpinfo` 失败 | `FATAL` | 输出末尾错误 |
+| dry-run | — | 零写入、零子进程 |
+
+幂等：
+
+- 源码 fetch 强制回锁定 commit；
+- `feeds update -a` 幂等；固定 commit 的 feed 不拉取；
+- `src-link` 每次重建 symlink/索引；
+- `feeds install -f` 幂等（已有 symlink 时脚本跳过或重建）；
+- 普通本地包覆盖式更新；补丁已应用跳过；
+- `feeds.conf` 每次按声明重写。
+
+---
+
+## 8. 测试计划（stdlib unittest，无网络）
+
+| 测试文件 | 覆盖点 |
+| --- | --- |
+| `test_build.py` | `BuildCtx` scoped、`Step` scope/children、结果码 |
+| `test_package.py` | `dest=""`、校验、动作顺序、无 `description` |
+| `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类 |
+| `test_feeds.py` | `Feed.conf_line`/commit 校验；`write_conf`（多 feed + `src-link`）；`update -a`；`install(feed, [..])` 单命令与 `-f`；`available`/`verify_commits`；索引解析与重名 |
+| `test_openwrt.py` | 动作顺序；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages`：来源严格匹配、重名 FATAL、`package/feeds/openwrt_local` 校验 |
+| `test_executor.py` | scope、children、重试、dry-run、退出码 |
+| `test_examples.py` | 加载 recipe、Step 非空、导入无副作用 |
+| `test_tools_*` | git（本地 bare 仓库）、download、copy、patch；不联网 |
+
+- 网络/真实 `prepare-tmpinfo` 测试由 `OPENWRT_BUILD_NETWORK_TEST=1` 开启，默认跳过。
+- `src-link` 集成测试：临时 workspace + 一个本地包目录，断言 `feeds.conf` 行、`feeds install -f` 命令、最终期望来源。
+
+---
+
+## 9. 实施顺序
+
+1. 仓库卫生：`.gitignore`、包 `__init__.py`。
+2. `lib/build.py`：`Step`、`BuildCtx`、`BuildResult`。
+3. `lib/tools/*` + 单测。
+4. `lib/package.py`：`dest=""`、移除 `description`。
+5. `lib/openwrt/package.py`：`OpenWrtPackage`、`override`、expected source。
+6. `lib/openwrt/feeds.py`：`Feed`、`Feeds`、`write_conf`、`update -a`、`install`、索引、commit 校验。
+7. `lib/openwrt/target.py`：动作编排、本地 feed 落位、`prepare-tmpinfo`、校验。
+8. `lib/executor.py`。
+9. `examples/*` + `examples/packages/hello`。
+10. `README.md`。
+11. 测试与 dry-run；基线提交。
+
+---
+
+## 10. 验收步骤
+
+```bash
+# 本机（macOS，仅开发验证）
+python3 -m unittest discover -s tests -v
+python3 examples/x86_64_generic.py --dry-run
+git status --short
+
+# Linux 构建机
+python3 examples/x86_64_generic.py
+git -C .build/src/openwrt rev-parse HEAD
+cat .build/src/openwrt/feeds.conf                          # 含 packages、luci
+test -d .build/src/openwrt/feeds/packages                  # 未引用的 feed 也更新了
+test -f .build/src/openwrt/package/hello/Makefile
+grep -q '^Package: luci$' .build/src/openwrt/tmp/.packageinfo
+grep -q 'Source-Makefile: package/feeds/luci/.*/luci/Makefile' .build/src/openwrt/tmp/.packageinfo
+python3 examples/x86_64_generic.py                         # 幂等
+
+# override（取消注释 dropbear 本地包示例后）
+grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
+  .build/src/openwrt/tmp/.packageinfo
+```
+
+---
+
+## 11. 假设与开放问题
+
+### 11.1 已确认假设
+
+- 构建机为 Ubuntu 24.04 x86_64，Python ≥3.10，装有 git、make、perl 与下载器，可出网。
+- 本期只做源码/feeds/包准备，不编译；generic x86_64 是测试目标。
+- 多 feed 全部 update（含未引用）；安装只针对声明的包；同一 feed 多包一次命令。
+- 自定义 feed 由 recipe 声明并生成 `feeds.conf`；commit 用 `^<sha>` 固定并二次校验。
+- 普通本地包在 `package/<name>`；override 本地包走 `src-link` 本地 feed，不删除核心源。
+- 任何重名默认 `FATAL`；只有 `override=True` 才通过 `feeds install -f` + `scan.awk` 覆盖。
+
+### 11.2 待在评审中确认
+
+1. **本地 override 的暂存目录**：当前在 `<workspace>/local-feeds/<name>`；是否需要放到 OpenWrt 树内（例如 `local-feeds/`）以便随树一起清理。
+2. **`src-link` 路径含空白**：当前直接拒绝；是否需要支持（feeds.conf 本身不支持引号）。
+3. **未引用 feed 是否也要 `feeds install` 其索引**：当前 update 全部，但只 install 声明的包。
+4. **本地 override 源目录 basename 必须等于核心源目录名**：这是 `scan.awk` 的限制；是否接受，或在校验失败时给出更强的自动改名建议。
+5. **`path` 的定位基准**：当前按声明时 cwd 解析；是否改为相对 recipe 文件目录。
+6. **`src` 包与 feed 包互斥**：是否允许“feed 包 + 本地补丁”。
+7. **根目录 `airpi.py` 的去留**：计划迁入 `examples/` 并删除根文件。
+8. **锁定版本**：x86 示例用 `a25fb07…`，AP3000M 用 `19a15f9…`；是否统一。
+9. **zip 是否本期解压**：当前只下载。
+10. **并发与锁**：是否需要文件锁防止同一 `.build/` 被两个进程同时写。
+11. **`from_feed` 的返回形态**：当前返回 `FeedPackages` 组对象，作为一个元素放入 `packages`；是否更希望返回可展开的 tuple（recipe 里写 `*OpenWrtPackage.from_feed(...)`）。
+
+---
+
+## 12. 后续阶段（本期之外）
+
+1. Config 阶段：生成/校验 `.config`，把已落位包映射进去。
+2. Build 阶段：`make -j$(nproc)`。
+3. Image 阶段：产物收集、校验和、命名。
+4. 发布：CI 或构建机脚本化，AP3000M 资产接入。
+
+扩展方式：新增阶段作为新的 `Step` 列表挂在 `OpenWrt` 上，由 executor 统一重试、scope 与日志。
+
+---
+
+## 13. 风险与对策
+
+| 风险 | 影响 | 对策 |
+| --- | --- | --- |
+| 全量 `feeds update -a` 慢 | 首次时间长 | 日志提示；后续增量；固定 commit 的 feed 不拉取 |
+| `prepare-tmpinfo` 首次慢（host prereq） | 首次时间长 | 日志提示；超时设足 |
+| `src-link` 本地 feed 名冲突 | 生成配置失败 | `openwrt_local` 保留名 + 声明期校验 |
+| override 依赖 basename | 多包核心源无法覆盖 | 校验重名并提示改名；不做破坏性删除 |
+| feed commit 被上游改写/不可达 | 无法签出 | `FATAL`，提示改用可达 commit |
+| `.packageinfo` 重名 | 构建歧义 | `FATAL`；override 走 feed 覆盖机制 |
+| 本地包让树变脏 | `git status` 未跟踪文件 | 预期行为；不使用 `git clean` 误删 |
+| 本机代理/网络不稳 | macOS 无法完整验收 | 完整流程放 Linux |
+
+---
+
+## 14. 修订记录
+
+| 日期 | 修改人 | 内容 |
+| --- | --- | --- |
+| 2026-10-23 | 接手方 | 初稿 |
+| 2026-10-23 | 接手方 | 引入 `OpenWrtPackage`；核心/feed 仅做存在性校验 |
+| 2026-10-23 | 接手方 | `OpenWrtPackage` 继承 `Package`、`src` 可选；本地包 build_dir 为 `package/<name>` |
+| 2026-10-23 | 接手方 | 移除 `description`；模块迁入 `lib/openwrt/`；实现 `feeds.py`；以 `.packageinfo` 为唯一索引；重名 `FATAL` |
+| 2026-10-23 | 接手方 | recipe 声明 `Feed` 并生成 `feeds.conf`；commit 固定并校验；feed 来源严格匹配；新增 `override` |
+| 2026-10-23 | 接手方 | 按反馈：多 feed 全量 update；`Feeds.install(feed, packages)` 批量安装；本地 override 改用 `src-link` 本地 feed + `feeds install -f`，取消删除核心目录 |
+| 2026-10-23 | 接手方 | 新增 recipe 侧 `OpenWrtPackage.from_feed(feed, *names, override=False) -> FeedPackages`，在 `packages` 参数中一次声明同一 feed 的多个包；执行时按 `(feed, override)` 合并为一次 install |
+| 2026-10-23 | 接手方 | 按计划实施：`lib/openwrt/` 模块、`Feeds`/`Feed`/包校验、`src-link` 本地 override、示例与 97 个单测；本地 feed 名使用 `openwrt_local`，匹配 `scripts/feeds` 的 `\w+` feed 名约束 |

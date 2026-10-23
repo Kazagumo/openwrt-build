@@ -1,0 +1,311 @@
+"""The OpenWrt build target: source tree, feeds and package validation."""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Iterable, Optional
+
+from lib.build import BuildCtx, BuildResult, Step
+from lib.package import Package, PackageSourceCode
+from lib.tools.git import is_tracked
+
+from .feeds import LOCAL_FEED, Feed, Feeds, PackageIndex
+from .package import FeedPackages, OpenWrtPackage
+
+log = logging.getLogger("openwrt-build")
+
+
+def _validate_component(value: str, label: str) -> str:
+    if not value or "/" in value or any(ch.isspace() for ch in value):
+        raise ValueError(f"invalid {label} {value!r}")
+    return value
+
+
+class OpenWrt(Package):
+    def __init__(
+        self,
+        src: PackageSourceCode,
+        *,
+        target: str = "x86",
+        subtarget: str = "64",
+        profile: str = "Generic",
+        feeds: Iterable = (),
+        packages: Iterable = (),
+    ) -> None:
+        if not isinstance(src, PackageSourceCode):
+            raise TypeError("src must be a PackageSourceCode")
+        if src.getDest() is None:
+            raise ValueError(
+                "OpenWrt src must fetch a directory (fetchFromGit/fetchFromGithub)"
+            )
+        _validate_component(target, "target")
+        _validate_component(subtarget, "subtarget")
+        if not profile:
+            raise ValueError("profile must not be empty")
+
+        super().__init__("openwrt", src)
+
+        self.target = target
+        self.subtarget = subtarget
+        self.profile = profile
+        self.feeds = tuple(feeds)
+        for feed in self.feeds:
+            if not isinstance(feed, Feed):
+                raise TypeError("feeds entries must be Feed instances")
+
+        self.packages = self._flatten(packages)
+        names = [pkg.name for pkg in self.packages]
+        if len(names) != len(set(names)):
+            duplicates = sorted({name for name in names if names.count(name) > 1})
+            raise ValueError(f"duplicate package declarations: {duplicates}")
+
+        declared_feeds = {feed.name for feed in self.feeds}
+        if declared_feeds:
+            for pkg in self.packages:
+                if pkg.feed is not None and pkg.feed not in declared_feeds:
+                    raise ValueError(
+                        f"package {pkg.name!r} uses feed {pkg.feed!r}, "
+                        f"which is not declared"
+                    )
+
+    @staticmethod
+    def _flatten(packages: Iterable) -> tuple[OpenWrtPackage, ...]:
+        result: list[OpenWrtPackage] = []
+        for item in packages:
+            if isinstance(item, FeedPackages):
+                result.extend(item.expand())
+            elif isinstance(item, OpenWrtPackage):
+                result.append(item)
+            elif isinstance(item, str):
+                result.append(OpenWrtPackage(item))
+            else:
+                raise TypeError(
+                    "packages entries must be OpenWrtPackage, FeedPackages or str"
+                )
+        return tuple(result)
+
+    def feed_packages(self) -> tuple[OpenWrtPackage, ...]:
+        return tuple(pkg for pkg in self.packages if pkg.kind == "feed")
+
+    def local_packages(self) -> tuple[OpenWrtPackage, ...]:
+        return tuple(pkg for pkg in self.packages if pkg.is_local())
+
+    def local_override_packages(self) -> tuple[OpenWrtPackage, ...]:
+        return tuple(pkg for pkg in self.packages if pkg.is_local_override())
+
+    # -- helpers -------------------------------------------------------
+    @staticmethod
+    def _root(ctx: BuildCtx, src: PackageSourceCode) -> str:
+        dest = src.getDest()
+        if dest is None:
+            raise RuntimeError("OpenWrt source directory is unknown")
+        return os.path.join(ctx.getBuildDir(), dest)
+
+    def _feeds(self, ctx: BuildCtx) -> Feeds:
+        return Feeds(self._root(ctx, self.src), ctx.getWorkspace(), self.feeds)
+
+    def _install_groups(self) -> dict[tuple[str, bool], list[str]]:
+        groups: dict[tuple[str, bool], list[str]] = {}
+        for pkg in self.feed_packages():
+            assert pkg.feed is not None
+            groups.setdefault((pkg.feed, pkg.override), []).append(pkg.name)
+        return groups
+
+    # -- steps ---------------------------------------------------------
+    def _layout_step(self) -> Step:
+        def check(ctx: BuildCtx) -> BuildResult:
+            root = self._root(ctx, self.src)
+            makefile = os.path.join(
+                root, "target", "linux", self.target, self.subtarget, "Makefile"
+            )
+            if not os.path.isfile(makefile):
+                return BuildResult.fatal(
+                    f"target layout {makefile} does not exist; "
+                    f"check target={self.target!r} subtarget={self.subtarget!r}"
+                )
+            return BuildResult.success()
+
+        return Step(
+            f"verify target {self.target}/{self.subtarget}", check
+        )
+
+    def _write_conf_step(self) -> Step:
+        def write(ctx: BuildCtx) -> BuildResult:
+            local_dir: Optional[str] = None
+            if self.local_override_packages():
+                local_dir = os.path.join(ctx.getWorkspace(), "local-feeds")
+            return self._feeds(ctx).write_conf(local_dir)
+
+        return Step("write feeds.conf", write)
+
+    def _update_step(self) -> Step:
+        return Step("feeds update -a", lambda ctx: self._feeds(ctx).update())
+
+    def _verify_step(self) -> Step:
+        return Step("verify pinned feed commits", lambda ctx: self._feeds(ctx).verify_commits())
+
+    def _install_step(self) -> Step:
+        groups = self._install_groups()
+
+        def install(ctx: BuildCtx) -> BuildResult:
+            feeds = self._feeds(ctx)
+            for (feed, override), names in groups.items():
+                log.info("installing %s from feed %s (override=%s)", names, feed, override)
+                result = feeds.install(feed, names, override=override)
+                if result.result != 0:
+                    return result
+            return BuildResult.success()
+
+        return Step("feeds install declared packages", install)
+
+    def _local_override_install_step(self) -> Step:
+        names = tuple(pkg.name for pkg in self.local_override_packages())
+
+        def install(ctx: BuildCtx) -> BuildResult:
+            return self._feeds(ctx).install(LOCAL_FEED, names, override=True)
+
+        return Step(f"feeds install -f -p {LOCAL_FEED}", install)
+
+    def _local_package_step(self, pkg: OpenWrtPackage) -> Step:
+        def scope(ctx: BuildCtx) -> str:
+            return os.path.join(
+                self._root(ctx, self.src), "package", pkg.name
+            )
+
+        return Step(
+            f"prepare package {pkg.name}",
+            scope=scope,
+            children=tuple(pkg.getActions()),
+        )
+
+    def _local_override_step(self, pkg: OpenWrtPackage) -> Step:
+        def scope(ctx: BuildCtx) -> str:
+            return os.path.join(ctx.getWorkspace(), "local-feeds", pkg.name)
+
+        return Step(
+            f"stage local override {pkg.name}",
+            scope=scope,
+            children=tuple(pkg.getActions()),
+        )
+
+    def _target_check_step(self, pkg: OpenWrtPackage) -> Step:
+        def check(ctx: BuildCtx) -> BuildResult:
+            root = self._root(ctx, self.src)
+            makefile = f"package/{pkg.name}/Makefile"
+            if os.path.isdir(os.path.join(root, "package", pkg.name)) and is_tracked(
+                root, makefile
+            ):
+                return BuildResult.fatal(
+                    f"package {pkg.name!r} would overwrite tracked core package "
+                    f"at {makefile}; declare override=True to use the local feed"
+                )
+            return BuildResult.success()
+
+        return Step(f"check package target {pkg.name}", check)
+
+    def _prepare_tmpinfo_step(self) -> Step:
+        return Step(
+            "make -s prepare-tmpinfo",
+            lambda ctx: self._feeds(ctx).prepare_tmpinfo(),
+        )
+
+    def _validate_step(self) -> Step:
+        def validate(ctx: BuildCtx) -> BuildResult:
+            return validate_packages(
+                self, self._root(ctx, self.src), ctx.getWorkspace()
+            )
+
+        return Step("validate packages", validate)
+
+    def getActions(self) -> list[Step]:
+        steps = super().getActions()
+        steps.append(self._layout_step())
+
+        overrides = self.local_override_packages()
+        for pkg in overrides:
+            steps.append(self._local_override_step(pkg))
+
+        needs_feeds = bool(self.feeds) or bool(self.feed_packages()) or bool(overrides)
+
+        if needs_feeds:
+            steps.append(self._write_conf_step())
+            steps.append(self._update_step())
+            if self.feeds:
+                steps.append(self._verify_step())
+            if self.feed_packages():
+                steps.append(self._install_step())
+            if overrides:
+                steps.append(self._local_override_install_step())
+
+        for pkg in self.local_packages():
+            if pkg.is_local_override():
+                continue
+            steps.append(self._target_check_step(pkg))
+            steps.append(self._local_package_step(pkg))
+
+        if self.packages:
+            steps.append(self._prepare_tmpinfo_step())
+            steps.append(self._validate_step())
+
+        return steps
+
+
+def validate_packages(
+    buildable: OpenWrt, openwrt_root: str, workspace: str
+) -> BuildResult:
+    feeds = Feeds(openwrt_root, workspace, buildable.feeds)
+    try:
+        index: PackageIndex = feeds.packageinfo()
+    except FileNotFoundError as exc:
+        return BuildResult.fatal(str(exc))
+
+    duplicates = index.duplicates()
+    if duplicates:
+        details = "; ".join(
+            f"{name}: " + ", ".join(entry.source_makefile for entry in entries)
+            for name, entries in sorted(duplicates.items())
+        )
+        return BuildResult.fatal(f"duplicate package names: {details}")
+
+    for pkg in buildable.packages:
+        entries = index.find(pkg.name)
+        if not entries:
+            return BuildResult.fatal(
+                f"package {pkg.name!r} is not present in tmp/.packageinfo"
+            )
+        if len(entries) > 1:
+            return BuildResult.fatal(
+                f"package {pkg.name!r} is ambiguous: "
+                + ", ".join(entry.source_makefile for entry in entries)
+            )
+        entry = entries[0]
+
+        if pkg.is_local():
+            expected = pkg.expected_source()
+            if entry.source_makefile != expected:
+                hint = ""
+                if pkg.is_local_override():
+                    hint = (
+                        " (local override must be installed from the "
+                        f"{LOCAL_FEED} feed)"
+                    )
+                return BuildResult.fatal(
+                    f"package {pkg.name!r} resolved to {entry.source_makefile}, "
+                    f"expected {expected}{hint}"
+                )
+        elif pkg.kind == "feed":
+            if entry.feed != pkg.feed:
+                return BuildResult.fatal(
+                    f"package {pkg.name!r} resolved to {entry.source_makefile}, "
+                    f"not to feed {pkg.feed!r}"
+                )
+        else:  # auto
+            if entry.feed is not None:
+                log.info(
+                    "package %s is provided by feed %s", pkg.name, entry.feed
+                )
+
+        log.info("package %s -> %s", pkg.name, entry.source_makefile)
+
+    return BuildResult.success()
