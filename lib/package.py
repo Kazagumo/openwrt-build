@@ -21,6 +21,8 @@ def _relative_dest(dest: str) -> str:
     An empty destination means "the current build directory" and normalizes
     to ".".  Absolute paths, paths escaping the build directory and paths
     starting with "-" (which git could mistake for an option) are rejected.
+    ``fetchFromGit`` treats an *omitted* destination specially (repository
+    name); an explicit empty string keeps the current-build-directory meaning.
     """
     if dest is None:
         dest = ""
@@ -61,6 +63,27 @@ def _validate_repo_url(url: str) -> str:
     return url
 
 
+def _repo_dir_name(url: str) -> str:
+    """Derive a clone directory from ``url`` the way ``git clone <url>`` does.
+
+    The last path component is used, with a trailing ``.git`` removed.  The
+    scp-like syntax ``[user@]host:path/repo`` is handled as well, so
+    ``git@github.com:openwrt/openwrt.git`` yields ``openwrt``.
+    """
+    trimmed = url.rstrip("/")
+    name = trimmed.rsplit("/", 1)[-1]
+    if ":" in name:
+        name = name.rsplit(":", 1)[-1]
+    if name.endswith(".git"):
+        name = name[: -len(".git")]
+    if name in ("", os.curdir, os.pardir):
+        raise ValueError(
+            f"cannot derive a destination from repository url {url!r}; "
+            "pass dest explicitly"
+        )
+    return name
+
+
 def _resolve(ctx: BuildCtx, dest: str) -> str:
     if dest == ".":
         return ctx.getBuildDir()
@@ -87,13 +110,21 @@ class PackageSourceCode:
     def fetchFromGit(
         self,
         repo_url: str,
-        dest: str = "",
+        dest: Optional[str] = None,
         *,
         commit: str = "",
         tag: str = "",
     ) -> "PackageSourceCode":
-        """Fetch a git repository at commit (preferred) or tag."""
+        """Fetch a git repository at commit (preferred) or tag.
+
+        When ``dest`` is omitted the directory is named after the repository,
+        exactly like ``git clone <url>`` without a destination argument.  An
+        explicit ``dest=""`` still means "the current build directory" (used
+        by local OpenWrt packages).
+        """
         url = _validate_repo_url(repo_url)
+        if dest is None:
+            dest = _repo_dir_name(url)
         dest_rel = _relative_dest(dest)
         ref = _validate_ref(commit or tag)
 
@@ -110,10 +141,11 @@ class PackageSourceCode:
         self,
         owner: str,
         repo: str,
-        dest: str = "",
+        dest: Optional[str] = None,
         *,
         rev: str = "",
     ) -> "PackageSourceCode":
+        """Fetch ``owner/repo`` from GitHub; ``dest`` defaults to ``repo``."""
         owner = owner.strip("/")
         repo = repo.strip("/")
         if not owner or not repo:

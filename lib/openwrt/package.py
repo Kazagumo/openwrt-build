@@ -36,10 +36,11 @@ class OpenWrtPackage(Package):
     def from_feed(
         cls,
         feed: str,
-        *names: str,
+        packages: list[str],
+        *,
         override: bool = False,
     ) -> "FeedPackages":
-        return FeedPackages(feed, *names, override=override)
+        return FeedPackages(feed, packages, override=override)
 
     def __init__(
         self,
@@ -151,10 +152,15 @@ class FeedPackages:
     def __init__(
         self,
         feed: str,
-        *names: str,
+        names: list[str],
+        *,
         override: bool = False,
     ) -> None:
         self.feed = _validate_feed_name(feed, allow_local=False)
+        if not isinstance(names, list):
+            raise ValueError(
+                f"names for feed {feed!r} must be a list of package names"
+            )
         if not names:
             raise ValueError(f"no packages declared for feed {feed!r}")
         for name in names:
@@ -163,7 +169,7 @@ class FeedPackages:
             raise ValueError(f"duplicate package names in feed group {feed!r}")
         if not isinstance(override, bool):
             raise ValueError("override must be a bool")
-        self.names = tuple(names)
+        self.names = list(names)
         self.override = override
 
     def expand(self) -> tuple[OpenWrtPackage, ...]:

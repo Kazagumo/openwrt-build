@@ -116,13 +116,20 @@ class OpenWrt(Package):
     def _layout_step(self) -> Step:
         def check(ctx: BuildCtx) -> BuildResult:
             root = self._root(ctx, self.src)
-            makefile = os.path.join(
-                root, "target", "linux", self.target, self.subtarget, "Makefile"
-            )
-            if not os.path.isfile(makefile):
+            target_dir = os.path.join(root, "target", "linux", self.target)
+            if not os.path.isdir(target_dir):
                 return BuildResult.fatal(
-                    f"target layout {makefile} does not exist; "
-                    f"check target={self.target!r} subtarget={self.subtarget!r}"
+                    f"unknown OpenWrt target {self.target!r}: "
+                    f"{target_dir} does not exist"
+                )
+            # A subtarget is described by target.mk, not by a Makefile:
+            # target/linux/<target>/Makefile lists subtargets, while
+            # target/linux/<target>/<subtarget>/target.mk implements one.
+            target_mk = os.path.join(target_dir, self.subtarget, "target.mk")
+            if not os.path.isfile(target_mk):
+                return BuildResult.fatal(
+                    f"unknown OpenWrt subtarget {self.target}/{self.subtarget}: "
+                    f"{target_mk} does not exist"
                 )
             return BuildResult.success()
 

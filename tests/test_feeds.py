@@ -33,6 +33,28 @@ class FeedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Feed("luci", "https://example.com/x", type="src-svn")
 
+    def test_local_feed(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "myfeed")
+        os.makedirs(path)
+
+        feed = Feed.local("myfeed", path)
+        self.assertTrue(feed.is_local)
+        self.assertEqual(feed.conf_line(), f"src-link myfeed {os.path.abspath(path)}")
+        self.assertEqual(
+            Feed("myfeed", path, type="src-link").conf_line(),
+            f"src-link myfeed {os.path.abspath(path)}",
+        )
+
+    def test_local_feed_validation(self):
+        with self.assertRaises(ValueError):
+            Feed.local("myfeed", os.path.join(tempfile.mkdtemp(), "missing"))
+        with self.assertRaises(ValueError):
+            Feed.local("openwrt_local", tempfile.mkdtemp())
+        with self.assertRaises(ValueError):
+            Feed("myfeed", tempfile.mkdtemp(), type="src-link", commit="a" * 40)
+
 
 class PackageIndexTests(unittest.TestCase):
     def setUp(self):
@@ -114,6 +136,20 @@ class FeedsConfigTests(unittest.TestCase):
             content = handle.read()
         self.assertIn("src-git luci https://example.com/luci.git", content)
         self.assertIn(f"src-link openwrt_local {local}", content)
+
+    def test_import_local_feed(self):
+        local_feed = os.path.join(self.tmp, "myfeed")
+        os.makedirs(local_feed)
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(Feed.local("myfeed", local_feed),),
+        )
+        self.assertEqual(feeds.write_conf().result, BUILD_SUCCESS)
+        with open(os.path.join(self.root, "feeds.conf"), encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertIn(f"src-link myfeed {local_feed}", content)
+        self.assertEqual(feeds.configured_feeds()["myfeed"], local_feed)
 
     def test_existing_default_is_preserved(self):
         with open(

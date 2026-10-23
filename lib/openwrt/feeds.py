@@ -36,7 +36,12 @@ def _validate_feed_name(name: str, *, allow_local: bool = True) -> str:
 
 
 class Feed:
-    """A feed declared by a recipe and written into feeds.conf."""
+    """A feed declared by a recipe and written into feeds.conf.
+
+    ``type="src-git"`` (default) declares a remote git feed; a commit may be
+    supplied to pin it.  ``type="src-link"`` imports an existing local
+    directory as a feed (no commit), which is useful for out-of-tree feeds.
+    """
 
     def __init__(
         self,
@@ -47,16 +52,40 @@ class Feed:
         type: str = "src-git",
     ) -> None:
         self.name = _validate_feed_name(name, allow_local=False)
+        if type not in ("src-git", "src-link"):
+            raise ValueError(
+                f"unsupported feed type {type!r} (use src-git or src-link)"
+            )
         if not url or any(ch.isspace() for ch in url):
-            raise ValueError(f"invalid feed url {url!r}")
-        if type != "src-git":
-            raise ValueError(f"unsupported feed type {type!r} (only src-git)")
-        if commit:
-            if not re.match(r"^[0-9a-fA-F]{7,40}$", commit):
-                raise ValueError(f"invalid commit {commit!r}")
+            raise ValueError(f"invalid feed source {url!r}")
+
+        if type == "src-link":
+            if commit:
+                raise ValueError("commit is not supported for src-link feeds")
+            path = os.path.abspath(url)
+            if not os.path.isdir(path):
+                raise ValueError(
+                    f"local feed {name!r} path {path!r} is not a directory"
+                )
+            self.url = path
+            self.commit = ""
+            self.type = type
+            return
+
+        if commit and not re.match(r"^[0-9a-fA-F]{7,40}$", commit):
+            raise ValueError(f"invalid commit {commit!r}")
         self.url = url
         self.commit = commit
         self.type = type
+
+    @classmethod
+    def local(cls, name: str, path: str) -> "Feed":
+        """Import a local directory as a ``src-link`` feed."""
+        return cls(name, path, type="src-link")
+
+    @property
+    def is_local(self) -> bool:
+        return self.type == "src-link"
 
     def conf_line(self) -> str:
         source = self.url
@@ -65,7 +94,10 @@ class Feed:
         return f"{self.type} {self.name} {source}"
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"Feed({self.name!r}, {self.url!r}, commit={self.commit!r})"
+        return (
+            f"Feed({self.name!r}, {self.url!r}, type={self.type!r}, "
+            f"commit={self.commit!r})"
+        )
 
 
 def _feed_from_source(source: str) -> Optional[str]:
@@ -359,10 +391,15 @@ class Feeds:
         return BuildResult.success()
 
     def prepare_tmpinfo(self) -> BuildResult:
-        """Regenerate tmp/.packageinfo for the current source tree."""
-        make = shutil.which("make")
+        """Regenerate tmp/.packageinfo for the current source tree.
+
+        OpenWrt requires GNU make >= 4.  macOS ships an old ``/usr/bin/make``,
+        so prefer ``gmake`` when it is installed (the same rule
+        ``scripts/feeds`` uses).
+        """
+        make = shutil.which("gmake") or shutil.which("make")
         if make is None:
-            return BuildResult.fatal("make is not available")
+            return BuildResult.fatal("GNU make is not available")
         proc = self._run(
             [make, "-s", "prepare-tmpinfo"],
             timeout=PREPARE_TIMEOUT,

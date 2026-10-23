@@ -26,13 +26,13 @@
 在 Ubuntu 24.04 x86_64 上，完成 **OpenWrt 源码拉取 + 多 feeds + 软件包声明/落位/校验**：
 
 1. 用 `Package` / `PackageSourceCode` 声明需要落盘的源码（本期主要是 OpenWrt 自身）。
-2. 在 recipe 中声明多个自定义 feed：`Feed(name, url, commit=...)`，生成 `feeds.conf`；**所有声明的 feed 都更新**，未被任何包引用的也更新；声明了 commit 的 feed 必须签出到该提交。
+2. 在 recipe 中声明多个自定义 feed：`Feed(name, url, commit=...)` 或 `Feed.local(name, path)`，生成 `feeds.conf`；**所有声明的 feed 都更新**，未被任何包引用的也更新；声明了 commit 的 feed 必须签出到该提交。
 3. 用 `OpenWrtPackage`（继承 `Package`，`src` 可选）声明 OpenWrt 软件包：
    - 核心包 / feed 包：不拉源码，通过 `tmp/.packageinfo` 校验；
    - 本地包：普通包落位到 `package/<name>`；`override=True` 的本地包通过本地产生的 `src-link` feed + `feeds install -f` 落位到 `package/feeds/openwrt_local/<name>`，不删除核心目录；
    - 声明 `feed=` 的包，最终来源必须严格匹配该 feed。
 4. 用 `lib/openwrt/feeds.py` 管理 feeds，并在 recipe 的 `packages` 参数中提供便捷方法：
-   - `OpenWrtPackage.from_feed(feed, *names, override=False)`：一次声明同一 feed 的多个包，返回 `FeedPackages`，可作为 `packages` 的一个元素；
+   - `OpenWrtPackage.from_feed(feed, names: list[str], override=False)`：一次声明同一 feed 的多个包，返回 `FeedPackages`，可作为 `packages` 的一个元素；
    - `Feeds.update()` 一次性更新全部 feed（`scripts/feeds update -a`，包含未被引用的 feed）；
    - `Feeds.install(feed, packages, override=False)` 一次性执行一条安装命令，多个 feed 循环调用；
    - 只安装声明的包，不使用 `scripts/feeds install -a`。
@@ -74,7 +74,7 @@
 - `OpenWrtPackage` **继承 `Package`**，`src` 可选；`Package` 没有 `description`。
 - `OpenWrt.packages` 接受 `OpenWrtPackage`、`FeedPackages` 或字符串（字符串是 `OpenWrtPackage(name)` 的语法糖）。
 - 覆盖是显式行为：`override=True` 才允许同名覆盖；默认任何重名都 `FATAL`。
-- 同一 feed 的多个包用 `OpenWrtPackage.from_feed("luci", "luci", "luci-ssl")` 一次声明；它返回 `FeedPackages`，执行时展开并按 feed 合并为一次 install。
+- 同一 feed 的多个包用 `OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"])` 一次声明；它返回 `FeedPackages`，执行时展开并按 feed 合并为一次 install。
 
 ---
 
@@ -118,9 +118,9 @@
 ### 3.1 本期实现（In Scope）
 
 - 源码声明模型：`Package` / `PackageSourceCode`。
-- 自定义 feed 声明：`Feed(name, url, commit=...)`；生成 `feeds.conf`；所有 feed 全量更新；commit 固定与校验。
+- 自定义 feed 声明：`Feed(name, url, commit=...)`（`src-git`）与 `Feed.local(name, path)`（`src-link` 导入本地目录）；生成 `feeds.conf`；所有 feed 全量更新；commit 固定与校验。
 - OpenWrt 软件包声明：`OpenWrtPackage(Package)`，`src` 可选，新增 `override`。
-- recipe 便捷声明：`OpenWrtPackage.from_feed(feed, *names, override=False) -> FeedPackages`，作为 `packages` 的一个元素携带同一 feed 的多个包。
+- recipe 便捷声明：`OpenWrtPackage.from_feed(feed, names: list[str], override=False) -> FeedPackages`，作为 `packages` 的一个元素携带同一 feed 的多个包。
 - feeds 管理（`lib/openwrt/feeds.py`）：
   - 写 `feeds.conf`（声明的 git feed + 本地 `src-link` feed）；
   - `scripts/feeds update -a`（包含未被引用的 feed）；
@@ -263,7 +263,7 @@ class Package:
     def getActions(self) -> list[Step]
 ```
 
-- `dest=""` 表示当前 build_dir（归一化为 `.`）。
+- `fetchFromGit`/`fetchFromGithub` 的 `dest` 省略时按仓库名落盘（与 `git clone <url>` 一致）；其余动作 `dest=""` 仍表示当前 build_dir（归一化为 `.`）。
 - 非空 `dest` 拒绝绝对路径、`..`、前导 `-`。
 - `commit` 优先于 `tag`；ref 为空表示默认分支。
 - `fetchFromZip` 只接受 http/https，本期只下载、不解压。
@@ -278,12 +278,13 @@ class PackageResolution:
     detail: str = ""
 
 class FeedPackages:
-    def __init__(self, feed: str, *names: str, override: bool = False)
+    def __init__(self, feed: str, names: list[str], *, override: bool = False)
     def expand(self) -> tuple[OpenWrtPackage, ...]
 
 class OpenWrtPackage(Package):
     @classmethod
-    def from_feed(cls, feed: str, *names: str, override: bool = False) -> FeedPackages
+    def from_feed(cls, feed: str, names: list[str], *,
+                  override: bool = False) -> FeedPackages
     def __init__(self, name: str, src: PackageSourceCode | None = None, *,
                  feed: str | None = None, path: str | None = None,
                  override: bool = False)
@@ -295,7 +296,7 @@ class OpenWrtPackage(Package):
 ```
 
 - `FeedPackages` 只是同一 feed 多个包的声明组；`expand()` 产出等价的 `OpenWrtPackage` 列表。
-- `from_feed(feed, *names, override=False)` 校验 feed/名称非空、names 非空且内部不重复，否则 `ValueError`。
+- `from_feed(feed, names: list[str], override=False)` 校验 feed/名称非空、names 为非空列表且内部不重复，否则 `ValueError`。
 - `OpenWrt.packages` 接受 `OpenWrtPackage | FeedPackages | str`；执行前统一展开为 `OpenWrtPackage`。
 
 - 四种形态：`src`、`path`、`feed`、裸名（auto）；`src`/`path`/`feed` 至多一个。
@@ -313,7 +314,11 @@ LOCAL_FEED = "openwrt_local"          # 保留名，禁止在 Feed 中重复
 
 class Feed:
     def __init__(self, name: str, url: str, *, commit: str = "", type: str = "src-git")
-    def conf_line(self) -> str        # src-git <name> <url>^<commit>
+    @classmethod
+    def local(cls, name: str, path: str) -> "Feed"    # src-link 本地目录
+    @property
+    def is_local(self) -> bool
+    def conf_line(self) -> str        # src-git <name> <url>^<commit> 或 src-link <name> <path>
 
 class PackageEntry:
     name: str
@@ -354,6 +359,11 @@ class Feeds:
   - 路径必须是绝对路径且不含空白（`feeds.conf` 以空白分隔字段）。
   - `LOCAL_FEED = "openwrt_local"` 为保留名；`Feed` 不得使用它。
 - `commit` 必须是 7–40 位十六进制，仅允许 `src-git`，写成 `<url>^<commit>`。
+- 本地 feed 用 `Feed.local(name, path)`（等价于 `Feed(name, path, type="src-link")`）：
+  - `path` 在声明期解析为绝对路径，必须是存在的目录；
+  - 不允许 `commit`；路径不得含空白；
+  - 生成 `src-link <name> <abs path>`，由 `scripts/feeds update -a` 建立 symlink 并生成索引；
+  - 本地 feed 的包可以用 `OpenWrtPackage(name, feed=...)` 声明，`override=True` 时安装带 `-f`。
 - 写入后执行 `scripts/feeds update -a`：
   - **所有** feed 都更新，包括没有任何包引用的 feed；
   - `src-link` feed 由脚本建立 symlink 并生成索引。
@@ -368,7 +378,7 @@ feeds.install("openwrt_local", ["dropbear"], override=True)
 ```
 
 - 每个调用只执行一条命令：`./scripts/feeds install [-f] -p <feed> <pkg>...`。
-- recipe 侧用 `OpenWrtPackage.from_feed("luci", "luci", "luci-ssl")` 声明；`OpenWrt` 展开后按 feed 合并成上述一次调用。
+- recipe 侧用 `OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"])` 声明；`OpenWrt` 展开后按 feed 合并成上述一次调用。
 - 调用前用 `available(feed)` 解析 `feeds/<feed>.index`，逐个确认包存在；同名多条 → `FATAL`。
 - 不使用 `scripts/feeds install -a`；只有 `override=True` 的批次加 `-f`。
 - 多个 feed 由 `OpenWrt` 循环调用；同一 feed 的普通批次与 override 批次各一次。
@@ -484,10 +494,10 @@ firmware = OpenWrt(
     ),
     packages=(
         OpenWrtPackage("dropbear"),
-        OpenWrtPackage.from_feed("luci", "luci", "luci-ssl"),
+        OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"]),
         OpenWrtPackage("hello", path="examples/packages/hello"),
         # OpenWrtPackage("dropbear", path="examples/packages/dropbear", override=True),
-        # OpenWrtPackage.from_feed("luci", "luci", "luci-ssl", override=True),
+        # OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"], override=True),
     ),
 )
 
@@ -522,7 +532,8 @@ README 覆盖：
 | `Package(src)` | `Package(name, src=None, *, depends)`（无 `description`） |
 | `OpenWrt(src, packages)` | `OpenWrt(src, *, target, subtarget, profile, feeds, packages)` |
 | — | `Feed(name, url, *, commit="", type="src-git")` |
-| — | `OpenWrtPackage.from_feed(feed, *names, override=False) -> FeedPackages` |
+| — | `Feed.local(name, path) -> Feed`（`src-link`） |
+| — | `OpenWrtPackage.from_feed(feed, names: list[str], override=False) -> FeedPackages` |
 | — | `OpenWrtPackage(name, src=None, *, feed=None, path=None, override=False)` |
 | — | `Feeds.install(feed, packages, *, override=False)` |
 | `packages=[Package | str]` | `packages=[OpenWrtPackage | FeedPackages | str]` |
@@ -627,7 +638,7 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 
 ### 11.1 已确认假设
 
-- 构建机为 Ubuntu 24.04 x86_64，Python ≥3.10，装有 git、make、perl 与下载器，可出网。
+- 构建机为 Ubuntu 24.04 x86_64，Python ≥3.10，装有 git、GNU make ≥4、perl 与下载器，可出网；macOS 上用 `gmake`。
 - 本期只做源码/feeds/包准备，不编译；generic x86_64 是测试目标。
 - 多 feed 全部 update（含未引用）；安装只针对声明的包；同一 feed 多包一次命令。
 - 自定义 feed 由 recipe 声明并生成 `feeds.conf`；commit 用 `^<sha>` 固定并二次校验。
@@ -672,7 +683,7 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | feed commit 被上游改写/不可达 | 无法签出 | `FATAL`，提示改用可达 commit |
 | `.packageinfo` 重名 | 构建歧义 | `FATAL`；override 走 feed 覆盖机制 |
 | 本地包让树变脏 | `git status` 未跟踪文件 | 预期行为；不使用 `git clean` 误删 |
-| 本机代理/网络不稳 | macOS 无法完整验收 | 完整流程放 Linux |
+| 本机代理/网络不稳 | macOS 无法完整验收 | 优先 `gmake`；完整流程放 Linux |
 
 ---
 
@@ -688,3 +699,5 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-23 | 接手方 | 按反馈：多 feed 全量 update；`Feeds.install(feed, packages)` 批量安装；本地 override 改用 `src-link` 本地 feed + `feeds install -f`，取消删除核心目录 |
 | 2026-10-23 | 接手方 | 新增 recipe 侧 `OpenWrtPackage.from_feed(feed, *names, override=False) -> FeedPackages`，在 `packages` 参数中一次声明同一 feed 的多个包；执行时按 `(feed, override)` 合并为一次 install |
 | 2026-10-23 | 接手方 | 按计划实施：`lib/openwrt/` 模块、`Feeds`/`Feed`/包校验、`src-link` 本地 override、示例与 97 个单测；本地 feed 名使用 `openwrt_local`，匹配 `scripts/feeds` 的 `\w+` feed 名约束 |
+| 2026-10-23 | 接手方 | 按反馈：`from_feed`/`FeedPackages` 的 `names` 由可变参数改为 `list[str]`，`FeedPackages.names` 保存列表 |
+| 2026-10-23 | 接手方 | 新增 `Feed.local(name, path)`：把本地目录作为 `src-link` feed 导入；`prepare_tmpinfo` 优先使用 `gmake`；本地 feed 示例 `myfeed`/`hello2` 已端到端验证 |

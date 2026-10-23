@@ -31,7 +31,7 @@ firmware = OpenWrt(
     ),
     packages=(
         OpenWrtPackage("dropbear"),
-        OpenWrtPackage.from_feed("luci", "luci", "luci-ssl"),
+        OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"]),
         # Vendor files and patches (assets not present yet):
         # src=... .copyFiles(source=os.path.abspath("Vendor"), dest="openwrt")
         #         .applyPatches(patch=os.path.abspath("Patches"), dest="openwrt")

@@ -6,6 +6,8 @@ import unittest
 from lib.build import BuildCtx, BUILD_SUCCESS
 from lib.package import Package, PackageSourceCode
 
+from tests.helpers import make_repo
+
 
 class PackageSourceCodeTests(unittest.TestCase):
     def setUp(self):
@@ -22,9 +24,42 @@ class PackageSourceCodeTests(unittest.TestCase):
         self.assertIn("https://github.com/openwrt/openwrt.git", actions[0].description)
         self.assertIn("abc", actions[0].description)
 
-    def test_empty_dest_means_build_dir(self):
+    def test_dest_defaults_to_repo_name(self):
         source = PackageSourceCode().fetchFromGit("https://example.com/x.git")
-        self.assertEqual(source.getDest(), ".")
+        self.assertEqual(source.getDest(), "x")
+
+    def test_github_dest_defaults_to_repo_name(self):
+        source = PackageSourceCode().fetchFromGithub(
+            owner="openwrt", repo="openwrt", rev="abc"
+        )
+        self.assertEqual(source.getDest(), "openwrt")
+        self.assertIn("-> openwrt", source.getActions()[0].description)
+
+    def test_dest_derivation_matches_git_clone(self):
+        cases = {
+            "https://example.com/x.git": "x",
+            "https://example.com/x": "x",
+            "https://example.com/owner/x.git/": "x",
+            "git@github.com:openwrt/openwrt.git": "openwrt",
+            "git@example.com:x.git": "x",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(
+                    PackageSourceCode().fetchFromGit(url).getDest(), expected
+                )
+
+    def test_explicit_dest_wins_over_repo_name(self):
+        source = PackageSourceCode().fetchFromGit(
+            "https://example.com/x.git", dest="pkg"
+        )
+        self.assertEqual(source.getDest(), "pkg")
+
+    def test_underivable_dest_is_rejected(self):
+        for url in ("https://example.com/.git", "git@example.com:.git"):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    PackageSourceCode().fetchFromGit(url)
 
     def test_dest_validation(self):
         for bad in ("/abs", "..", "../x", "-option"):
@@ -54,6 +89,18 @@ class PackageSourceCodeTests(unittest.TestCase):
         self.assertTrue(descriptions[0].startswith("git fetch"))
         self.assertTrue(descriptions[1].startswith("copy"))
         self.assertTrue(descriptions[2].startswith("apply patches"))
+
+    def test_fetch_without_dest_clones_into_repo_named_dir(self):
+        repo = os.path.join(self.tmp, "src", "hello")
+        make_repo(repo)
+        workspace = os.path.join(self.tmp, "work")
+        source = PackageSourceCode().fetchFromGit(repo)
+        self.assertEqual(source.getDest(), "hello")
+
+        result = source.getActions()[0](BuildCtx(workspace))
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        checkout = os.path.join(workspace, "src", "hello")
+        self.assertTrue(os.path.isfile(os.path.join(checkout, "file.txt")))
 
     def test_copy_files_runs_in_build_dir(self):
         source_dir = os.path.join(self.tmp, "src")

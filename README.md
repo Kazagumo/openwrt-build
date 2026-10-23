@@ -10,7 +10,8 @@ preparation and package validation; it does not generate `.config` or run
 - Ubuntu 24.04 x86_64 build machine (the framework also runs on macOS for
   development and unit tests).
 - Python >= 3.10.
-- `git`, `make`, `perl`, and one of `aria2c`, `wget` or `curl`.
+- `git`, GNU make >= 4 (`gmake` on macOS), `perl`, and one of `aria2c`,
+  `wget` or `curl`.
 - Network access to GitHub / OpenWrt feed servers.
 
 ## Quick start
@@ -52,7 +53,7 @@ Everything is written under `.build/`:
 Several packages from one feed can be declared in one call:
 
 ```python
-OpenWrtPackage.from_feed("luci", "luci", "luci-ssl")
+OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"])
 ```
 
 They are installed with a single `./scripts/feeds install -p luci luci luci-ssl`.
@@ -64,6 +65,7 @@ feeds=(
     Feed("packages", "https://git.openwrt.org/feed/packages.git"),
     Feed("luci", "https://git.openwrt.org/project/luci.git"),
     # Feed("luci", "https://git.openwrt.org/project/luci.git", commit="<40-hex>"),
+    Feed.local("myfeed", "./myfeed"),   # import a local directory as src-link
 )
 ```
 
@@ -73,6 +75,10 @@ feeds=(
   feeds not referenced by any package.
 - A feed with `commit=` is written as `url^<commit>`; after update its HEAD is
   verified against the declared commit.
+- `Feed.local(name, path)` imports an existing local directory as an OpenWrt
+  `src-link` feed. The path is resolved at declaration time, must be a
+  directory, and cannot carry a commit. Packages from it are declared with
+  `OpenWrtPackage(name, feed="myfeed")`.
 - Only declared packages are installed; `feeds install -a` is never used.
 
 ## Local override packages

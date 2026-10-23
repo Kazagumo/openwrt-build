@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import unittest
 
+from lib.build import BUILD_FATAL, BUILD_SUCCESS, BuildCtx
 from lib.openwrt import (
     Feed,
     OpenWrt,
@@ -44,7 +45,7 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         firmware = make_openwrt(
             [
                 "dropbear",
-                OpenWrtPackage.from_feed("luci", "luci", "luci-ssl"),
+                OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"]),
                 OpenWrtPackage("hello", path=hello),
             ],
             feeds=[Feed("luci", "https://example.com/luci.git")],
@@ -73,7 +74,7 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         firmware = make_openwrt(
             [
                 "dropbear",
-                OpenWrtPackage.from_feed("luci", "luci", "luci-ssl"),
+                OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"]),
                 OpenWrtPackage("hello", path=hello),
                 OpenWrtPackage("override", path=override, override=True),
             ],
@@ -122,6 +123,62 @@ class OpenWrtDeclarationTests(unittest.TestCase):
                 os.path.join("local-feeds", "override")
             )
         )
+
+
+class TargetLayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = os.path.join(self.tmp, "src", "openwrt")
+        os.makedirs(self.root)
+
+    def _firmware(self, target: str = "x86", subtarget: str = "64") -> OpenWrt:
+        return OpenWrt(
+            PackageSourceCode().fetchFromGithub(owner="openwrt", repo="openwrt"),
+            target=target,
+            subtarget=subtarget,
+        )
+
+    def _layout_step(self, firmware: OpenWrt):
+        for step in firmware.getActions():
+            if step.description.startswith("verify target"):
+                return step
+        raise AssertionError("layout step is missing")
+
+    def _write_subtarget(self, target="x86", subtarget="64", *, target_mk=True):
+        path = os.path.join(self.root, "target", "linux", target, subtarget)
+        os.makedirs(path, exist_ok=True)
+        if target_mk:
+            with open(os.path.join(path, "target.mk"), "w", encoding="utf-8") as handle:
+                handle.write("ARCH:=x86_64\n")
+
+    def test_subtarget_is_recognized_by_target_mk(self):
+        self._write_subtarget()
+        result = self._layout_step(self._firmware())(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+
+    def test_missing_target_mk_is_fatal(self):
+        self._write_subtarget(target_mk=False)
+        result = self._layout_step(self._firmware())(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("target.mk", result.fail_msg)
+        self.assertIn("x86/64", result.fail_msg)
+
+    def test_unknown_target_is_fatal(self):
+        result = self._layout_step(self._firmware(target="nope"))(
+            BuildCtx(self.tmp)
+        )
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("unknown OpenWrt target", result.fail_msg)
+
+    def test_unknown_subtarget_is_fatal(self):
+        self._write_subtarget()
+        result = self._layout_step(self._firmware(subtarget="mips"))(
+            BuildCtx(self.tmp)
+        )
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("unknown OpenWrt subtarget", result.fail_msg)
+        self.assertIn("x86/mips", result.fail_msg)
 
 
 class ValidatePackagesTests(unittest.TestCase):

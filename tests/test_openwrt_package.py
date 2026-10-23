@@ -115,19 +115,22 @@ class OpenWrtPackageTests(unittest.TestCase):
             OpenWrtPackage("x", PackageSourceCode())
 
     def test_from_feed(self):
-        group = OpenWrtPackage.from_feed("luci", "luci", "luci-ssl")
+        group = OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"])
         self.assertIsInstance(group, FeedPackages)
+        self.assertEqual(group.names, ["luci", "luci-ssl"])
         expanded = group.expand()
         self.assertEqual([pkg.name for pkg in expanded], ["luci", "luci-ssl"])
         self.assertTrue(all(pkg.feed == "luci" for pkg in expanded))
 
     def test_from_feed_validation(self):
         with self.assertRaises(ValueError):
-            OpenWrtPackage.from_feed("luci")
+            OpenWrtPackage.from_feed("luci", [])
         with self.assertRaises(ValueError):
-            OpenWrtPackage.from_feed("luci", "luci", "luci")
+            OpenWrtPackage.from_feed("luci", ["luci", "luci"])
         with self.assertRaises(ValueError):
-            OpenWrtPackage.from_feed("openwrt_local", "x")
+            OpenWrtPackage.from_feed("openwrt_local", ["x"])
+        with self.assertRaises(ValueError):
+            OpenWrtPackage.from_feed("luci", "luci")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
