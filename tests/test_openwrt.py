@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from lib.build import BUILD_FATAL, BUILD_SUCCESS, BuildCtx
+from lib.executor import execute_steps
 from lib.openwrt import (
     Feed,
     OpenWrt,
@@ -15,7 +16,7 @@ from lib.package import PackageSourceCode
 from tests.helpers import write_packageinfo
 
 
-def make_openwrt(packages, feeds=()):
+def make_openwrt(packages, feeds=(), config=None):
     src = PackageSourceCode().fetchFromGithub(
         owner="openwrt", repo="openwrt", dest="openwrt", rev="deadbeef"
     )
@@ -23,6 +24,8 @@ def make_openwrt(packages, feeds=()):
         src,
         target="x86",
         subtarget="64",
+        profile="Generic",
+        config=config,
         feeds=feeds,
         packages=packages,
     )
@@ -39,6 +42,76 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         with open(os.path.join(path, "Makefile"), "w", encoding="utf-8") as handle:
             handle.write("include $(TOPDIR)/rules.mk\n")
         return path
+
+    def _seed_config(self) -> str:
+        path = os.path.join(self.tmp, "seed.defconfig")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("CONFIG_TARGET_x86=y\n")
+        return path
+
+    def _config_step(self, firmware: OpenWrt):
+        for step in firmware.getActions():
+            if step.description == "prepare config":
+                return step
+        raise AssertionError("config step is missing")
+
+    def test_no_config_step_without_source(self):
+        firmware = make_openwrt([])
+        self.assertIsNone(firmware.config)
+        descriptions = [step.description for step in firmware.getActions()]
+        self.assertNotIn("prepare config", descriptions)
+
+    def test_config_step_is_ordered_after_layout_and_before_feeds(self):
+        config = PackageSourceCode().copyFiles(
+            source=self._seed_config(), dest=""
+        )
+        firmware = make_openwrt(
+            [],
+            feeds=[Feed("luci", "https://example.com/luci.git")],
+            config=config,
+        )
+        self.assertIs(firmware.config, config)
+        descriptions = [step.description for step in firmware.getActions()]
+        layout = descriptions.index("verify target x86/64")
+        prepare = descriptions.index("prepare config")
+        write = descriptions.index("write feeds.conf")
+        self.assertLess(layout, prepare)
+        self.assertLess(prepare, write)
+        self.assertEqual(
+            [step.description for step in self._config_step(firmware).children],
+            [step.description for step in config.getActions()],
+        )
+
+    def test_config_step_scope_is_openwrt_root(self):
+        config = PackageSourceCode().copyFiles(
+            source=self._seed_config(), dest=""
+        )
+        firmware = make_openwrt([], config=config)
+        step = self._config_step(firmware)
+        self.assertEqual(
+            step.scope(BuildCtx(self.tmp)),
+            os.path.join(self.tmp, "src", "openwrt"),
+        )
+
+    def test_config_actions_run_in_openwrt_root(self):
+        config = PackageSourceCode().copyFiles(
+            source=self._seed_config(), dest=""
+        )
+        firmware = make_openwrt([], config=config)
+        result = execute_steps([self._config_step(firmware)], BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        target = os.path.join(
+            self.tmp, "src", "openwrt", "seed.defconfig"
+        )
+        self.assertTrue(os.path.isfile(target))
+
+    def test_config_must_be_package_source_code(self):
+        with self.assertRaises(TypeError):
+            make_openwrt([], config="not-a-source")
+
+    def test_config_source_without_actions_is_rejected(self):
+        with self.assertRaises(ValueError):
+            make_openwrt([], config=PackageSourceCode())
 
     def test_flatten_groups_strings_and_packages(self):
         hello = self._local_package("hello")
@@ -137,6 +210,7 @@ class TargetLayoutTests(unittest.TestCase):
             PackageSourceCode().fetchFromGithub(owner="openwrt", repo="openwrt"),
             target=target,
             subtarget=subtarget,
+            profile="Generic",
         )
 
     def _layout_step(self, firmware: OpenWrt):

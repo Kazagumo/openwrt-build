@@ -10,7 +10,7 @@ from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
 from lib.package import PackageSourceCode
 
 OPENWRT_REV = "a25fb079b1463cd5d7d69c6d9a1c28d873291ebb"
-HERE = os.path.dirname(os.path.abspath(__file__))
+dirpath = os.path.dirname(os.path.abspath(__file__))
 
 firmware = OpenWrt(
     src=PackageSourceCode().fetchFromGithub(
@@ -21,25 +21,24 @@ firmware = OpenWrt(
     target="x86",
     subtarget="64",
     profile="Generic",
+    # Stage a seed config in the OpenWrt root (fetchUrl only downloads):
+    # config=PackageSourceCode().fetchUrl(
+    #     "https://example.com/x86_64_generic_defconfig",
+    #     filename="defconfig",
+    # ),
     feeds=(
         # This feed is not referenced by any package but is still updated.
         Feed("packages", "https://git.openwrt.org/feed/packages.git"),
         Feed("luci", "https://git.openwrt.org/project/luci.git"),
         # Import a local directory as a src-link feed:
-        Feed.local("myfeed", os.path.join(HERE, "local-feed")),
+        Feed.local("myfeed", os.path.join(dirpath, "local-feed")),
         # Pin a feed to a commit:
         # Feed("luci", "https://git.openwrt.org/project/luci.git", commit="<40-hex>"),
     ),
     packages=(
         OpenWrtPackage("dropbear"),
-        OpenWrtPackage.from_feed (
-            feed = "luci",
-            packages = [
-                "luci",
-                "luci-ssl"
-                ]
-            ),
-        OpenWrtPackage("hello", path=os.path.join(HERE, "packages/hello")),
+        OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"]),
+        OpenWrtPackage("hello", path=os.path.join(dirpath, "packages/hello")),
         OpenWrtPackage("hello2", feed="myfeed"),
         # Local package overriding a core package (installed from the
         # generated openwrt_local src-link feed):

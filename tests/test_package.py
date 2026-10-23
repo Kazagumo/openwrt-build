@@ -1,12 +1,28 @@
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
-from lib.build import BuildCtx, BUILD_SUCCESS
+from lib.build import BuildCtx, BUILD_SUCCESS, BuildResult
 from lib.package import Package, PackageSourceCode
+from lib.tools import download as download_module
 
 from tests.helpers import make_repo
+
+
+class FakeDownloader:
+    name = "fake"
+    path = "/fake"
+
+    def __init__(self, content: bytes = b"payload") -> None:
+        self.content = content
+
+    def download(self, url: str, dest: str) -> subprocess.CompletedProcess[str]:
+        with open(dest, "wb") as handle:
+            handle.write(self.content)
+        return subprocess.CompletedProcess([url], 0, "", "")
 
 
 class PackageSourceCodeTests(unittest.TestCase):
@@ -76,6 +92,78 @@ class PackageSourceCodeTests(unittest.TestCase):
             PackageSourceCode().fetchFromGit(
                 "https://example.com/x.git", dest="pkg", commit="a b"
             )
+
+    def test_fetch_url_downloads_one_file_without_unpacking(self):
+        workspace = os.path.join(self.tmp, "work")
+        source = PackageSourceCode().fetchUrl(
+            "https://example.com/configs/defconfig?raw=1"
+        )
+        self.assertEqual(len(source.getActions()), 1)
+        self.assertIsNone(source.getDest())
+
+        fake = FakeDownloader(b"CONFIG_TARGET_x86=y\n")
+        with mock.patch.object(
+            download_module, "find_downloader", return_value=fake
+        ):
+            result = source.getActions()[0](BuildCtx(workspace))
+
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        target = os.path.join(workspace, "src", "defconfig")
+        self.assertTrue(os.path.isfile(target))
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), b"CONFIG_TARGET_x86=y\n")
+        self.assertFalse(os.path.isdir(target))
+
+    def test_fetch_url_filename_override_and_sha256(self):
+        workspace = os.path.join(self.tmp, "work")
+        source = PackageSourceCode().fetchUrl(
+            "https://example.com/file.bin",
+            dest="cfg",
+            filename="defconfig",
+            sha256="a" * 64,
+        )
+        action = source.getActions()[0]
+        self.assertIn("-> cfg/defconfig", action.description)
+
+        with mock.patch(
+            "lib.package.download_file", return_value=BuildResult.success()
+        ) as download:
+            result = action(BuildCtx(workspace))
+
+        self.assertEqual(result.result, BUILD_SUCCESS)
+        download.assert_called_once_with(
+            "https://example.com/file.bin",
+            os.path.join(workspace, "src", "cfg", "defconfig"),
+            sha256="a" * 64,
+        )
+
+    def test_fetch_url_rejects_bad_filenames(self):
+        for bad in ("..", ".", "../x", "a/b", "a\\b", "-x", "\0x"):
+            with self.subTest(filename=bad):
+                with self.assertRaises(ValueError):
+                    PackageSourceCode().fetchUrl(
+                        "https://example.com/x", filename=bad
+                    )
+
+    def test_fetch_url_dest_validation(self):
+        for bad in ("/abs", "..", "../x", "-option"):
+            with self.subTest(dest=bad):
+                with self.assertRaises(ValueError):
+                    PackageSourceCode().fetchUrl(
+                        "https://example.com/x", dest=bad
+                    )
+
+    def test_fetch_url_requires_a_file_name(self):
+        with self.assertRaises(ValueError):
+            PackageSourceCode().fetchUrl("https://example.com/")
+        with self.assertRaises(ValueError):
+            PackageSourceCode().fetchUrl("https://example.com/a%2Fb")
+
+    def test_fetch_from_zip_delegates_to_fetch_url(self):
+        source = PackageSourceCode().fetchFromZip("https://example.com/a.zip")
+        self.assertEqual(len(source.getActions()), 1)
+        self.assertIsNone(source.getDest())
+        self.assertIn("-> ./a.zip", source.getActions()[0].description)
 
     def test_action_order(self):
         source = (

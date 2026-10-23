@@ -1,9 +1,9 @@
 # openwrt-build
 
 Declarative Python framework that prepares an OpenWrt source tree, custom
-feeds and packages for a firmware build. This phase covers source/feed
-preparation and package validation; it does not generate `.config` or run
-`make -j` yet.
+feeds, packages and a seed configuration for a firmware build. This phase
+covers source/feed preparation, config source staging and package validation;
+it does not generate `.config`, run `make defconfig` or run `make -j` yet.
 
 ## Requirements
 
@@ -35,6 +35,7 @@ Everything is written under `.build/`:
 └── src/openwrt/               # OpenWrt source tree
     ├── feeds.conf             # generated from the recipe
     ├── feeds/<feed>/          # all declared feeds are updated
+    ├── defconfig              # optional staged config source
     ├── package/<name>/        # normal local packages
     ├── package/feeds/<feed>/  # installed feed packages
     └── tmp/.packageinfo       # authoritative package index
@@ -93,6 +94,27 @@ Limitation: the local package directory name must match the core source
 directory basename, otherwise the core source is not filtered and the build
 fails with a duplicate-package error.
 
+## Config source
+
+A recipe can stage a seed configuration in the OpenWrt tree:
+
+```python
+config=PackageSourceCode().fetchUrl(
+    "https://example.com/x86_64_generic_defconfig",
+    filename="defconfig",
+),
+```
+
+- `OpenWrt(config=...)` accepts a `PackageSourceCode`. Its actions run with the
+  OpenWrt root as `build_dir`, after the source tree has been laid out and
+  before any feeds work.
+- `fetchUrl(url, dest="", *, filename="", sha256="")` downloads one file and
+  never unpacks it. `dest` is a directory relative to the OpenWrt root;
+  `filename` overrides the URL basename.
+- The canonical names are `<openwrt>/defconfig` (preferred seed) and
+  `<openwrt>/.config`. Generation, validation and diff of `.config` are not
+  implemented yet.
+
 ## Validation
 
 After installing feeds and local packages the framework runs
@@ -132,7 +154,9 @@ lib/
 
 ## Known limitations
 
-- `.config` generation, compilation and image collection are not implemented.
+- `.config` generation, `make defconfig`, config validation and diff are not
+  implemented; only the config source is staged.
+- Compilation and image collection are not implemented.
 - Zip sources are downloaded but not unpacked.
 - No file lock; do not run two builds against the same `.build/` concurrently.
 - Removing or changing a feed's commit may require deleting

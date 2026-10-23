@@ -27,32 +27,39 @@ class OpenWrt(Package):
         self,
         src: PackageSourceCode,
         *,
-        target: str = "x86",
-        subtarget: str = "64",
-        profile: str = "Generic",
+        target: str = "",
+        subtarget: str = "",
+        profile: str = "",
+        config: Optional[PackageSourceCode] = None,
         feeds: Iterable = (),
         packages: Iterable = (),
     ) -> None:
         if not isinstance(src, PackageSourceCode):
-            raise TypeError("src must be a PackageSourceCode")
+            raise TypeError("invalid PackageSourceCode")
         if src.getDest() is None:
             raise ValueError(
-                "OpenWrt src must fetch a directory (fetchFromGit/fetchFromGithub)"
+                "OpenWrt src must fetch a directory"
             )
         _validate_component(target, "target")
         _validate_component(subtarget, "subtarget")
         if not profile:
             raise ValueError("profile must not be empty")
+        if config is not None:
+            if not isinstance(config, PackageSourceCode):
+                raise TypeError("config must be a PackageSourceCode")
+            if not config.getActions():
+                raise ValueError("config source has no actions")
 
         super().__init__("openwrt", src)
 
         self.target = target
         self.subtarget = subtarget
         self.profile = profile
+        self.config = config
         self.feeds = tuple(feeds)
         for feed in self.feeds:
             if not isinstance(feed, Feed):
-                raise TypeError("feeds entries must be Feed instances")
+                raise TypeError("invalid Feeds")
 
         self.packages = self._flatten(packages)
         names = [pkg.name for pkg in self.packages]
@@ -135,6 +142,15 @@ class OpenWrt(Package):
 
         return Step(
             f"verify target {self.target}/{self.subtarget}", check
+        )
+
+    def _config_step(self) -> Step:
+        if self.config is None:
+            raise RuntimeError("config source is not configured")
+        return Step(
+            "prepare config",
+            scope=lambda ctx: self._root(ctx, self.src),
+            children=tuple(self.config.getActions()),
         )
 
     def _write_conf_step(self) -> Step:
@@ -228,6 +244,8 @@ class OpenWrt(Package):
     def getActions(self) -> list[Step]:
         steps = super().getActions()
         steps.append(self._layout_step())
+        if self.config is not None:
+            steps.append(self._config_step())
 
         overrides = self.local_override_packages()
         for pkg in overrides:

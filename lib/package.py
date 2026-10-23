@@ -1,4 +1,4 @@
-"""Declarative source packages: fetch, copy and patch source trees."""
+"""Declarative source packages: fetch sources/files, copy and patch."""
 
 from __future__ import annotations
 
@@ -45,6 +45,28 @@ def _relative_dest(dest: str) -> str:
     if normalized.startswith("-"):
         raise ValueError(f"dest must not start with '-', got {dest!r}")
     return normalized
+
+
+def _validate_filename(filename: str) -> str:
+    """Validate a local file name for a downloaded file."""
+    if not isinstance(filename, str):
+        raise ValueError(
+            f"filename must be a string, got {type(filename).__name__}"
+        )
+    if not filename or filename in (os.curdir, os.pardir):
+        raise ValueError(f"invalid filename {filename!r}")
+    if (
+        os.path.basename(filename) != filename
+        or os.sep in filename
+        or (os.altsep is not None and os.altsep in filename)
+        or "\\" in filename
+    ):
+        raise ValueError(
+            f"filename must be a single path component, got {filename!r}"
+        )
+    if filename.startswith("-") or "\0" in filename:
+        raise ValueError(f"invalid filename {filename!r}")
+    return filename
 
 
 def _validate_ref(ref: str) -> str:
@@ -157,6 +179,34 @@ class PackageSourceCode:
             tag=rev,
         )
 
+    def fetchUrl(
+        self,
+        url: str,
+        dest: str = "",
+        *,
+        filename: str = "",
+        sha256: str = "",
+    ) -> "PackageSourceCode":
+        """Download a single file into dest; the file is never unpacked.
+
+        ``dest`` is a build-relative directory (empty means the current build
+        directory).  The local name defaults to the last URL path component
+        and can be overridden with ``filename``.
+        """
+        dest_rel = _relative_dest(dest)
+        name = _validate_filename(
+            filename if filename else filename_from_url(url)
+        )
+
+        def do_download(ctx: BuildCtx) -> BuildResult:
+            target_dir = _resolve(ctx, dest_rel)
+            return download_file(
+                url, os.path.join(target_dir, name), sha256=sha256
+            )
+
+        self._add(f"download {url} -> {dest_rel}/{name}", do_download)
+        return self
+
     def fetchFromZip(
         self,
         url: str,
@@ -165,15 +215,7 @@ class PackageSourceCode:
         sha256: str = "",
     ) -> "PackageSourceCode":
         """Download a zip file into dest (not unpacked in this phase)."""
-        dest_rel = _relative_dest(dest)
-        filename = filename_from_url(url)
-
-        def do_download(ctx: BuildCtx) -> BuildResult:
-            target_dir = _resolve(ctx, dest_rel)
-            return download_file(url, os.path.join(target_dir, filename), sha256=sha256)
-
-        self._add(f"download {url} -> {dest_rel}/{filename}", do_download)
-        return self
+        return self.fetchUrl(url, dest, sha256=sha256)
 
     def copyFiles(self, source: str, dest: str = "") -> "PackageSourceCode":
         """Copy a local file or directory tree into the build tree."""
