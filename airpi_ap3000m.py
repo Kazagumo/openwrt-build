@@ -7,11 +7,32 @@
 import os
 import sys
 
-# sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 from lib.executor import callBuildTarget
 from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
 from lib.package import PackageSourceCode
+from honk.honk import HonkBuilder
+
+# build honk seperately hence it requires external rust/bpf toolchain.
+honk = HonkBuilder(
+    src=PackageSourceCode()
+        .fetchFromGithub (
+            owner="kenzok8",
+            repo="openwrt-honk",
+            dest="openwrt-honk"
+        )
+        .fetchFromGithub (
+            owner="daeuniverse",
+            repo="honk",
+            dest="honk-src"
+        ),
+    openwrt_honk_dir = "openwrt-honk",
+    honk_src_dir = "honk-src",
+    output = "./",
+    arch="aarch64"
+)
+
+callBuildTarget(honk)
+
 
 kernel_config = """
 # language
@@ -75,6 +96,10 @@ firmware = OpenWrt(
         Feed.local(
             name = "vendor",
             path = "./support-files/vendor"
+        ),
+        Feed.local(
+            name = "honk",
+            path = "./openwrt-honk"
         )
     ),
     packages=(
@@ -132,6 +157,13 @@ firmware = OpenWrt(
         "luci-app-turboacc-mtk",
         "mtkhqos_util",
         "mtk-smp",
+        # honk proxy package
+        OpenWrtPackage.from_feed(
+            feed = "honk",
+            packages = [
+                "luci-app-honk"
+            ]
+        ),
         # vendor packages(fanctrl,huawei modem,personal adjustment)
         OpenWrtPackage.from_feed (
             feed = "vendor",
@@ -177,6 +209,4 @@ firmware = OpenWrt(
     ),
 )
 
-
-if __name__ == "__main__":
-    raise SystemExit(callBuildTarget(firmware))
+callBuildTarget(firmware)
