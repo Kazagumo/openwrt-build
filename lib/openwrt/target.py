@@ -135,10 +135,8 @@ class OpenWrt(Package):
                 ],
             ),
             BuildTarget(
-                "配置",
-                [
-                    "准备源码",
-                    "更新/安装Feeds",
+                target_name="配置",
+                target_steps=[
                     ConditionalSteps(
                         when=self.has_config,
                         steps=["准备Seed配置"],
@@ -153,8 +151,12 @@ class OpenWrt(Package):
                     "生成配置Diff",
                 ],
             ),
-            BuildTarget("编译", ["配置"]),
+            BuildTarget(
+                target_name="编译",
+                target_steps=["准备源码","更新/安装Feeds","配置"]
+                ),
         ]
+
         self._validate_buildtargets()
 
     @staticmethod
