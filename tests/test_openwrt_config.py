@@ -6,7 +6,6 @@ import unittest
 from unittest import mock
 
 from lib.build import BUILD_FATAL, BUILD_SUCCESS
-from lib.openwrt import config as config_module
 from lib.openwrt.config import (
     append_extra_config,
     diff_config,
@@ -16,6 +15,8 @@ from lib.openwrt.config import (
     validate_config,
     write_generated_config,
 )
+from lib.tools import make as make_module
+from lib.tools import run as run_module
 
 
 class TempDirTestCase(unittest.TestCase):
@@ -193,29 +194,31 @@ class MakeDefconfigTests(TempDirTestCase):
             handle.write("CONFIG_TARGET_x86=y\n")
         proc = subprocess.CompletedProcess(["gmake"], 0, "", "")
         with mock.patch.object(
-            config_module, "_find_make", return_value="/fake/gmake"
+            make_module, "find_make", return_value="/fake/gmake"
         ), mock.patch.object(
-            config_module.subprocess, "run", return_value=proc
+            run_module.subprocess, "run", return_value=proc
         ) as run:
             result = make_defconfig(self.root)
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
-        self.assertEqual(run.call_args.args[0], ["/fake/gmake", "-s", "defconfig"])
+        self.assertEqual(
+            run.call_args.args[0], ["/fake/gmake", "-s", "defconfig"]
+        )
 
     def test_failure_is_fatal(self):
         with open(os.path.join(self.root, ".config"), "w", encoding="utf-8") as handle:
             handle.write("CONFIG_TARGET_x86=y\n")
         proc = subprocess.CompletedProcess(["gmake"], 2, "", "bad config")
         with mock.patch.object(
-            config_module, "_find_make", return_value="/fake/gmake"
+            make_module, "find_make", return_value="/fake/gmake"
         ), mock.patch.object(
-            config_module.subprocess, "run", return_value=proc
+            run_module.subprocess, "run", return_value=proc
         ):
             result = make_defconfig(self.root)
         self.assertEqual(result.result, BUILD_FATAL)
         self.assertIn("bad config", result.fail_msg)
 
     def test_missing_make_is_fatal(self):
-        with mock.patch.object(config_module, "_find_make", return_value=None):
+        with mock.patch.object(make_module, "find_make", return_value=None):
             result = make_defconfig(self.root)
         self.assertEqual(result.result, BUILD_FATAL)
         self.assertIn("GNU make", result.fail_msg)
@@ -330,9 +333,9 @@ class DiffConfigTests(TempDirTestCase):
         proc = subprocess.CompletedProcess(["diffconfig"], 0, "CONFIG_X=y\n", "")
         output = os.path.join(self.tmp, "config.diff")
         with mock.patch.object(
-            config_module, "_find_make", return_value="/fake/gmake"
+            make_module, "find_make", return_value="/fake/gmake"
         ), mock.patch.object(
-            config_module.subprocess, "run", return_value=proc
+            run_module.subprocess, "run", return_value=proc
         ):
             result = diff_config(self.root, output)
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
@@ -343,13 +346,22 @@ class DiffConfigTests(TempDirTestCase):
         result = diff_config(self.root, os.path.join(self.tmp, "config.diff"))
         self.assertEqual(result.result, BUILD_FATAL)
 
+    def test_missing_make_is_fatal(self):
+        self._write_script()
+        with mock.patch.object(make_module, "find_make", return_value=None):
+            result = diff_config(
+                self.root, os.path.join(self.tmp, "config.diff")
+            )
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("GNU make", result.fail_msg)
+
     def test_script_failure_is_fatal(self):
         self._write_script()
         proc = subprocess.CompletedProcess(["diffconfig"], 1, "", "boom")
         with mock.patch.object(
-            config_module, "_find_make", return_value="/fake/gmake"
+            make_module, "find_make", return_value="/fake/gmake"
         ), mock.patch.object(
-            config_module.subprocess, "run", return_value=proc
+            run_module.subprocess, "run", return_value=proc
         ):
             result = diff_config(self.root, os.path.join(self.tmp, "config.diff"))
         self.assertEqual(result.result, BUILD_FATAL)

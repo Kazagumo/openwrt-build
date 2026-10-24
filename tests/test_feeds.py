@@ -8,6 +8,8 @@ from unittest import mock
 from lib.build import BUILD_FATAL, BUILD_SUCCESS
 from lib.openwrt import Feed, Feeds, PackageIndex
 from lib.openwrt import feeds as feeds_module
+from lib.tools import make as make_module
+from lib.tools import run as run_module
 
 from tests.helpers import write_packageinfo
 
@@ -202,14 +204,16 @@ class FeedsCommandTests(unittest.TestCase):
     def test_update_uses_all_feeds(self):
         captured = {}
 
-        def fake_run(instance, args, *, timeout, operation):
+        def fake_run(args, **kwargs):
             captured["args"] = args
+            captured["cwd"] = kwargs.get("cwd")
             return self._ok(args)
 
-        with mock.patch.object(Feeds, "_run", fake_run):
+        with mock.patch.object(run_module.subprocess, "run", fake_run):
             result = self.feeds.update()
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
         self.assertEqual(captured["args"], [self.script, "update", "-a"])
+        self.assertEqual(captured["cwd"], self.root)
 
     def test_install_batches_one_feed(self):
         write_packageinfo(
@@ -218,11 +222,11 @@ class FeedsCommandTests(unittest.TestCase):
         )
         captured = {}
 
-        def fake_run(instance, args, *, timeout, operation):
+        def fake_run(args, **kwargs):
             captured["args"] = args
             return self._ok(args)
 
-        with mock.patch.object(Feeds, "_run", fake_run):
+        with mock.patch.object(run_module.subprocess, "run", fake_run):
             result = self.feeds.install("luci", ["luci", "luci-ssl"])
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
         self.assertEqual(
@@ -237,11 +241,11 @@ class FeedsCommandTests(unittest.TestCase):
         )
         captured = {}
 
-        def fake_run(instance, args, *, timeout, operation):
+        def fake_run(args, **kwargs):
             captured["args"] = args
             return self._ok(args)
 
-        with mock.patch.object(Feeds, "_run", fake_run):
+        with mock.patch.object(run_module.subprocess, "run", fake_run):
             result = self.feeds.install("luci", ["luci"], override=True)
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
         self.assertEqual(
@@ -287,19 +291,21 @@ class FeedsCommandTests(unittest.TestCase):
     def test_prepare_tmpinfo(self):
         captured = {}
 
-        def fake_run(instance, args, *, timeout, operation):
+        def fake_run(args, **kwargs):
             captured["args"] = args
             return self._ok(args)
 
-        with mock.patch.object(feeds_module.shutil, "which", return_value="/usr/bin/make"), mock.patch.object(
-            Feeds, "_run", fake_run
-        ):
+        with mock.patch.object(
+            make_module, "find_make", return_value="/usr/bin/make"
+        ), mock.patch.object(run_module.subprocess, "run", fake_run):
             result = self.feeds.prepare_tmpinfo()
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
-        self.assertEqual(captured["args"], ["/usr/bin/make", "-s", "prepare-tmpinfo"])
+        self.assertEqual(
+            captured["args"], ["/usr/bin/make", "-s", "prepare-tmpinfo"]
+        )
 
     def test_prepare_tmpinfo_without_make(self):
-        with mock.patch.object(feeds_module.shutil, "which", return_value=None):
+        with mock.patch.object(make_module, "find_make", return_value=None):
             result = self.feeds.prepare_tmpinfo()
         self.assertEqual(result.result, BUILD_FATAL)
 

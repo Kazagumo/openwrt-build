@@ -2,8 +2,10 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from lib.build import BUILD_FATAL, BUILD_SUCCESS, BUILD_FAIL_UNRECOVERABLE
+from lib.tools import run as run_module
 from lib.tools.git import fetch_repo, head_commit, is_tracked
 
 from tests.helpers import make_repo
@@ -73,6 +75,15 @@ class GitFetchTests(unittest.TestCase):
         result = fetch_repo(other, dest)
         self.assertEqual(result.result, BUILD_FATAL)
         self.assertIn("tracks", result.fail_msg)
+
+    def test_missing_git_is_fatal(self):
+        dest = self._dest("fresh")
+        with mock.patch.object(
+            run_module.subprocess, "run", side_effect=OSError("no git")
+        ):
+            result = fetch_repo(self.repo, dest)
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("git is not available", result.fail_msg)
 
     def test_unknown_ref_is_unrecoverable(self):
         dest = self._dest()

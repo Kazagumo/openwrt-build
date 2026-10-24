@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import subprocess
 import urllib.parse
 from typing import Optional
 
 from lib.build import BuildResult
+from lib.tools.run import (
+    RETURNCODE_MISSING,
+    failure_reason,
+    find_program,
+    run,
+)
 
 # Preference order: most capable/fastest first, curl as the last resort.
 DOWNLOADERS = ("aria2c", "wget", "curl")
@@ -71,43 +76,20 @@ class Downloader:
         ]
 
     def download(self, url: str, dest: str) -> subprocess.CompletedProcess[str]:
-        command = self._command(url, dest)
-        try:
-            return subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except OSError as exc:
-            return subprocess.CompletedProcess(
-                args=command,
-                returncode=127,
-                stdout="",
-                stderr=str(exc),
-            )
+        return run(self._command(url, dest))
 
 
 def find_downloader() -> Optional[Downloader]:
     """Return the first downloader available on PATH, in preference order."""
-    for name in DOWNLOADERS:
-        path = shutil.which(name)
-        if path is not None:
-            return Downloader(name, path)
-    return None
+    found = find_program(*DOWNLOADERS)
+    if found is None:
+        return None
+    return Downloader(*found)
 
 
 def download_error_detail(proc: subprocess.CompletedProcess[str]) -> str:
     """Turn a failed download into one short, reportable line."""
-    output = (proc.stderr or "").strip() or (proc.stdout or "").strip()
-    output = " ".join(output.split())
-    if len(output) > 300:
-        output = output[:297] + "..."
-    if proc.returncode == 127 and not output:
-        return "no downloader available"
-    if not output:
-        return f"downloader exited with status {proc.returncode}"
-    return f"exit status {proc.returncode}: {output}"
+    return failure_reason(proc, program="downloader", max_output=300)
 
 
 def _sha256(path: str) -> str:
@@ -148,7 +130,7 @@ def download_file(url: str, dest: str, *, sha256: str = "") -> BuildResult:
         except OSError:
             pass
         detail = f"download {url} to {dest} failed: {download_error_detail(proc)}"
-        if proc.returncode == 127:
+        if proc.returncode == RETURNCODE_MISSING:
             return BuildResult.fatal(detail)
         return BuildResult.recoverable(detail)
 

@@ -7,11 +7,11 @@ import logging
 import os
 import re
 import shutil
-import subprocess
-import tempfile
 from typing import Optional
 
 from lib.build import BuildResult
+from lib.tools import make as make_tools
+from lib.tools import run as run_tools
 
 log = logging.getLogger("openwrt-build")
 
@@ -19,53 +19,12 @@ SEED_DIR = "config"
 DEFCONFIG_NAME = "defconfig"
 CONFIG_NAME = ".config"
 DIFF_NAME = "config.diff"
-MAKE_TIMEOUT = 1800
 DIFF_TIMEOUT = 1800
 
 
 def profile_slug(profile: str) -> str:
     """Turn a human profile name into an OpenWrt device symbol suffix."""
     return re.sub(r"[^a-z0-9]+", "_", profile.strip().lower()).strip("_")
-
-
-def _run(
-    args: list[str],
-    *,
-    cwd: str,
-    timeout: int,
-    operation: str,
-    env: Optional[dict[str, str]] = None,
-) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(
-            args,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-            env=env,
-        )
-    except OSError as exc:
-        return subprocess.CompletedProcess(args, 127, "", str(exc))
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(
-            args, 124, "", f"{operation} timed out after {timeout}s"
-        )
-
-
-def _detail(
-    proc: subprocess.CompletedProcess[str], operation: str
-) -> str:
-    output = (proc.stderr or "").strip() or (proc.stdout or "").strip()
-    output = " ".join(output.split())
-    if len(output) > 800:
-        output = "..." + output[-797:]
-    if proc.returncode == 127:
-        return f"{operation} failed: executable not available ({output})"
-    if not output:
-        return f"{operation} failed: exit status {proc.returncode}"
-    return f"{operation} failed: exit status {proc.returncode}: {output}"
 
 
 def _write_atomic(path: str, content: str) -> BuildResult:
@@ -83,10 +42,6 @@ def _write_atomic(path: str, content: str) -> BuildResult:
             pass
         return BuildResult.fatal(f"cannot write {absolute}: {exc}")
     return BuildResult.success()
-
-
-def _find_make() -> Optional[str]:
-    return shutil.which("gmake") or shutil.which("make")
 
 
 def prepare_seed_config(staging: str, openwrt_root: str) -> BuildResult:
@@ -250,17 +205,11 @@ def append_extra_config(root: str, extra: str) -> BuildResult:
 
 def make_defconfig(root: str) -> BuildResult:
     """Run ``make -s defconfig`` in the OpenWrt tree."""
-    make = _find_make()
-    if make is None:
-        return BuildResult.fatal("GNU make is not available")
-    proc = _run(
-        [make, "-s", "defconfig"],
-        cwd=root,
-        timeout=MAKE_TIMEOUT,
-        operation="make -s defconfig",
-    )
+    proc = make_tools.run_make(root, "defconfig")
     if proc.returncode != 0:
-        return BuildResult.fatal(_detail(proc, "make -s defconfig"))
+        return BuildResult.fatal(
+            run_tools.error_detail(proc, "make -s defconfig")
+        )
     if not os.path.isfile(os.path.join(root, CONFIG_NAME)):
         return BuildResult.fatal(
             f"make -s defconfig did not create {CONFIG_NAME}"
@@ -351,46 +300,27 @@ def validate_config(
     return BuildResult.success()
 
 
-def _diff_env() -> tuple[Optional[dict[str, str]], Optional[tempfile.TemporaryDirectory]]:
-    make = _find_make()
-    if make is None:
-        return None, None
-    shim = tempfile.TemporaryDirectory(prefix="openwrt-build-make-")
-    link = os.path.join(shim.name, "make")
-    try:
-        os.symlink(make, link)
-    except OSError:
-        try:
-            shutil.copy2(make, link)
-            os.chmod(link, 0o755)
-        except OSError:
-            shim.cleanup()
-            return None, None
-    env = os.environ.copy()
-    env["PATH"] = shim.name + os.pathsep + env.get("PATH", "")
-    return env, shim
-
-
 def diff_config(root: str, output: str) -> BuildResult:
     """Run OpenWrt's diffconfig.sh and save its output."""
     script = os.path.join(root, "scripts", "diffconfig.sh")
     if not os.path.isfile(script):
         return BuildResult.fatal(f"{script} does not exist")
 
-    env, shim = _diff_env()
-    if env is None or shim is None:
-        return BuildResult.fatal("GNU make is not available for diffconfig")
-    try:
-        proc = _run(
+    with make_tools.gnu_make_env() as env:
+        if env is None:
+            return BuildResult.fatal(
+                "GNU make is not available for diffconfig"
+            )
+        proc = run_tools.run(
             [script],
             cwd=root,
             timeout=DIFF_TIMEOUT,
             operation="scripts/diffconfig.sh",
             env=env,
         )
-    finally:
-        shim.cleanup()
 
     if proc.returncode != 0:
-        return BuildResult.fatal(_detail(proc, "scripts/diffconfig.sh"))
+        return BuildResult.fatal(
+            run_tools.error_detail(proc, "scripts/diffconfig.sh")
+        )
     return _write_atomic(output, proc.stdout)

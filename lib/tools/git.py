@@ -8,6 +8,12 @@ import subprocess
 from typing import Optional
 
 from lib.build import BuildResult
+from lib.tools.run import (
+    RETURNCODE_MISSING,
+    error_detail,
+    failure_reason,
+    run,
+)
 
 # git errors which mean "this ref does not exist", not "the network failed".
 _MISSING_REF_MARKERS = (
@@ -25,33 +31,12 @@ _MISSING_REF_MARKERS = (
 
 def run_git(*args: str) -> subprocess.CompletedProcess[str]:
     """Run git without a shell, capturing output instead of raising."""
-    try:
-        return subprocess.run(
-            ["git", *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        return subprocess.CompletedProcess(
-            args=["git", *args],
-            returncode=127,
-            stdout="",
-            stderr=str(exc),
-        )
+    return run(["git", *args])
 
 
 def git_error_detail(proc: subprocess.CompletedProcess[str]) -> str:
     """Turn a failed git invocation into one short, reportable line."""
-    output = (proc.stderr or "").strip() or (proc.stdout or "").strip()
-    output = " ".join(output.split())
-    if len(output) > 300:
-        output = output[:297] + "..."
-    if proc.returncode == 127:
-        return f"git is not available ({output})" if output else "git is not available"
-    if not output:
-        return f"git exited with status {proc.returncode}"
-    return f"exit status {proc.returncode}: {output}"
+    return failure_reason(proc, program="git", max_output=300)
 
 
 def _normalize_url(url: str) -> str:
@@ -69,8 +54,8 @@ def _is_git_repo(path: str) -> bool:
 
 
 def _classify(proc: subprocess.CompletedProcess[str], operation: str) -> BuildResult:
-    detail = f"{operation} failed: {git_error_detail(proc)}"
-    if proc.returncode == 127:
+    detail = error_detail(proc, operation, program="git", max_output=300)
+    if proc.returncode == RETURNCODE_MISSING:
         return BuildResult.fatal(detail)
     lowered = (proc.stderr or "").lower()
     if any(marker in lowered for marker in _MISSING_REF_MARKERS):
@@ -125,7 +110,12 @@ def _clone_atomic(url: str, dest: str, ref: str) -> BuildResult:
         if checked_out.returncode != 0:
             shutil.rmtree(partial, ignore_errors=True)
             return BuildResult.unrecoverable(
-                f"checkout {ref!r} in {dest} failed: {git_error_detail(checked_out)}"
+                error_detail(
+                    checked_out,
+                    f"checkout {ref!r} in {dest}",
+                    program="git",
+                    max_output=300,
+                )
             )
     else:
         cloned = run_git("clone", "--depth", "1", url, partial)

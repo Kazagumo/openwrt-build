@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import subprocess
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
 from lib.build import BuildResult
+from lib.tools import make as make_tools
+from lib.tools import run as run_tools
 from lib.tools.git import head_commit
 
 LOCAL_FEED = "openwrt_local"
@@ -21,7 +21,6 @@ _CONF_LINE_RE = re.compile(
 _COMMIT_RE = re.compile(r"^(?P<base>.+)\^(?P<commit>[0-9a-fA-F]{7,40})$")
 
 UPDATE_TIMEOUT = 1800
-PREPARE_TIMEOUT = 1800
 INSTALL_TIMEOUT = 1800
 
 
@@ -260,54 +259,20 @@ class Feeds:
     def _script(self) -> str:
         return os.path.join(self.openwrt_root, "scripts", "feeds")
 
-    def _run(
-        self,
-        args: list[str],
-        *,
-        timeout: int,
-        operation: str,
-    ) -> subprocess.CompletedProcess[str]:
-        try:
-            return subprocess.run(
-                args,
-                cwd=self.openwrt_root,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout,
-            )
-        except OSError as exc:
-            return subprocess.CompletedProcess(args, 127, "", str(exc))
-        except subprocess.TimeoutExpired:
-            return subprocess.CompletedProcess(
-                args, 124, "", f"{operation} timed out after {timeout}s"
-            )
-
-    @staticmethod
-    def _detail(proc: subprocess.CompletedProcess[str], operation: str) -> str:
-        output = (proc.stderr or "").strip() or (proc.stdout or "").strip()
-        output = " ".join(output.split())
-        if len(output) > 800:
-            output = "..." + output[-797:]
-        if proc.returncode == 127:
-            return f"{operation} failed: executable not available ({output})"
-        if not output:
-            return f"{operation} failed: exit status {proc.returncode}"
-        return f"{operation} failed: exit status {proc.returncode}: {output}"
-
     def update(self) -> BuildResult:
         """Update every feed listed in feeds.conf (including unused ones)."""
         script = self._script()
         if not os.path.isfile(script):
             return BuildResult.fatal(f"{script} does not exist")
-        proc = self._run(
+        proc = run_tools.run(
             [script, "update", "-a"],
+            cwd=self.openwrt_root,
             timeout=UPDATE_TIMEOUT,
             operation="feeds update",
         )
         if proc.returncode != 0:
-            detail = self._detail(proc, "feeds update -a")
-            if proc.returncode == 127:
+            detail = run_tools.error_detail(proc, "feeds update -a")
+            if proc.returncode == run_tools.RETURNCODE_MISSING:
                 return BuildResult.fatal(detail)
             return BuildResult.recoverable(detail)
         return BuildResult.success()
@@ -381,33 +346,24 @@ class Feeds:
         if override:
             command.append("-f")
         command.extend(["-p", feed, *names])
-        proc = self._run(
+        proc = run_tools.run(
             command,
+            cwd=self.openwrt_root,
             timeout=INSTALL_TIMEOUT,
             operation=f"feeds install {feed}",
         )
         if proc.returncode != 0:
-            return BuildResult.fatal(self._detail(proc, f"feeds install {feed}"))
+            return BuildResult.fatal(
+                run_tools.error_detail(proc, f"feeds install {feed}")
+            )
         return BuildResult.success()
 
     def prepare_tmpinfo(self) -> BuildResult:
-        """Regenerate tmp/.packageinfo for the current source tree.
-
-        OpenWrt requires GNU make >= 4.  macOS ships an old ``/usr/bin/make``,
-        so prefer ``gmake`` when it is installed (the same rule
-        ``scripts/feeds`` uses).
-        """
-        make = shutil.which("gmake") or shutil.which("make")
-        if make is None:
-            return BuildResult.fatal("GNU make is not available")
-        proc = self._run(
-            [make, "-s", "prepare-tmpinfo"],
-            timeout=PREPARE_TIMEOUT,
-            operation="make -s prepare-tmpinfo",
-        )
+        """Regenerate tmp/.packageinfo for the current source tree."""
+        proc = make_tools.run_make(self.openwrt_root, "prepare-tmpinfo")
         if proc.returncode != 0:
             return BuildResult.fatal(
-                self._detail(proc, "make -s prepare-tmpinfo")
+                run_tools.error_detail(proc, "make -s prepare-tmpinfo")
             )
         return BuildResult.success()
 

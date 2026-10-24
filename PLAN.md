@@ -165,7 +165,7 @@ openwrt-build/
 │   ├── build.py                     # 结果码、BuildResult、Step、BuildCtx（scoped）
 │   ├── executor.py                  # 执行 + 重试 + argparse
 │   ├── package.py                   # PackageSourceCode、Package
-│   ├── tools/                       # git/download/copy/patch/archive
+│   ├── tools/                       # git/download/copy/patch/archive/make
 │   └── openwrt/
 │       ├── __init__.py              # 导出 OpenWrt、OpenWrtPackage、FeedPackages、Feed、Feeds、PackageIndex
 │       ├── target.py                # OpenWrt
@@ -554,16 +554,29 @@ class OpenWrt(Package):
 - 若核心包由多包 Makefile 定义且目录名不同，覆盖会留下重名 → `FATAL`；用户需把本地包目录命名为核心源目录名。
 - 不删除任何核心源；失败的 override 不会破坏树。
 
-### 5.7 工具层（全部返回 `BuildResult`）
+### 5.7 工具层（外部命令统一走 `lib/tools/run.py`）
+
+**`lib/tools/run.py`**
+
+- `run(args, *, cwd, timeout, env, operation)`：无 shell 执行；缺可执行文件返回 127，超时返回 124。
+- `failure_reason` / `error_detail`：stderr 优先、空白压缩、尾部截断（默认 800 字符）的统一错误文案。
+- `find_program(*names)` / `missing_result(args, message)`：PATH 查找与合成的 127 结果。
+- 其余工具模块不再直接调用 `subprocess`。
 
 **`lib/tools/git.py`**
 
-- 保留 `run_git` / `git_error_detail`。
+- `run_git` / `git_error_detail` 基于 `run.py`。
 - `fetch_repo(url, dest, ref) -> BuildResult`：origin 校验、空目录清理、`.partial` 原子落位；网络失败 `RECOVERABLE`，ref 不存在 `UNRECOVERABLE`，缺 git `FATAL`。
 - `is_tracked(repo_root, relative_path) -> bool`。
 - `head_commit(repo_dir) -> str | None`。
 
-**`lib/tools/download.py`**：下载器选择、原子下载、可选 sha256。
+**`lib/tools/make.py`**
+
+- `find_make()`：优先 `gmake`（macOS），否则 `make`。
+- `run_make(cwd, *args)`：执行 `make -s ...`；缺 make 返回 127，超时返回 124。
+- `gnu_make_env()`：为 `scripts/diffconfig.sh` 提供临时的 `make -> gmake` PATH shim，退出时自动清理。
+
+**`lib/tools/download.py`**：下载器选择、原子下载、可选 sha256；下载器进程走 `run.py`。
 **`lib/tools/archive.py`**：按扩展名解压 zip/tar/tar.gz/tar.xz，拒绝绝对路径、`..`、越界链接与设备文件。
 **`lib/tools/copy.py`**：覆盖式合并。
 **`lib/tools/patch.py`**：排序过滤、`is_applied`、冲突 `FATAL`；已验证 `git -C <子目录> apply` 语义。
@@ -865,3 +878,5 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-24 | 接手方 | dry-run 改为基于 `getBuildPlan` 输出目标层级（`target 编译 → target 配置 → ...`），执行步骤仍由同一计划扁平化得到 |
 | 2026-10-24 | 接手方 | dry-run 渲染改为树形：`├─`/`└─`、目标/步骤名分层、相对 `cwd:`、头部目标计数；TTY 下自动着色 |
 | 2026-10-24 | 接手方 | 实现配置阶段：config 源在 `<workspace>/config` 暂存并自动选择单文件/`defconfig`/`.config` 重命名为 `.config`；生成 target/profile/package 配置、package `config=` 与 `extraConfig`；`make defconfig`、校验与 `config.diff` |
+| 2026-10-24 | 接手方 | 提取 `config.py`/`feeds.py` 重复的 make 调用与进程执行逻辑到 `lib/tools/make.py`（`find_make`、`run_make`、`run_command`、`command_error_detail`、`gnu_make_env`），行为与超时不变 |
+| 2026-10-24 | 接手方 | 按反馈：所有外部命令执行、超时/缺失程序处理、错误文案与 PATH 查找统一到 `lib/tools/run.py`（`run`、`failure_reason`、`error_detail`、`find_program`、`missing_result`）；git/download/make 不再直接调用 `subprocess` |

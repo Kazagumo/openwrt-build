@@ -254,7 +254,7 @@ lib/
 ├── build.py                 # BuildCtx, Step, BuildTarget, ConditionalSteps
 ├── executor.py              # retries, dry-run, target selection, CLI
 ├── package.py               # PackageSourceCode, Package, buildtarget
-├── tools/                   # git, download, copy, patch, archive
+├── tools/                   # run (subprocess), git, download, copy, patch, archive, make
 └── openwrt/
     ├── target.py            # OpenWrt target, conditions and validation
     ├── package.py           # OpenWrtPackage, FeedPackages
