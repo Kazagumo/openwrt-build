@@ -11,6 +11,8 @@ from lib.build import (
     BUILD_SUCCESS,
     BuildCtx,
     BuildResult,
+    BuildPlanStep,
+    BuildPlanTarget,
     BuildTarget,
     ConditionalSteps,
     Step,
@@ -386,8 +388,14 @@ class Package:
             return None
         return self.buildtarget[-1]
 
-    def getSteps(self, names: list[str]) -> list[Step]:
-        """Expand step names and target names into executable steps."""
+    def getBuildPlan(
+        self, names: list[str]
+    ) -> list[BuildPlanTarget | BuildPlanStep]:
+        """Resolve names into a target/step tree without executing anything.
+
+        Conditional groups are evaluated here, so the returned tree is exactly
+        the plan that ``getSteps`` flattens for execution.
+        """
         if not isinstance(names, list):
             raise ValueError("steps must be a list of step or target names")
 
@@ -396,17 +404,20 @@ class Package:
         targets = {
             target.target_name: target for target in self.buildtarget
         }
-        result: list[Step] = []
 
-        def expand(name: str, stack: tuple[str, ...]) -> None:
+        def expand(
+            name: str, stack: tuple[str, ...]
+        ) -> list[BuildPlanTarget | BuildPlanStep]:
             if not isinstance(name, str) or not name:
                 raise ValueError(f"invalid step or target name {name!r}")
             if name in stack:
                 chain = " -> ".join((*stack, name))
                 raise ValueError(f"cyclic build target reference: {chain}")
             if name in registry:
-                result.extend(self._factory_steps(name, registry[name]))
-                return
+                steps = self._factory_steps(name, registry[name])
+                if not steps:
+                    return []
+                return [BuildPlanStep(name, steps)]
 
             target = targets.get(name)
             if target is None:
@@ -416,21 +427,29 @@ class Package:
                     f"available: {', '.join(available)}"
                 )
 
+            entries: list[BuildPlanTarget | BuildPlanStep] = []
             for entry in target.target_steps:
                 if isinstance(entry, str):
-                    expand(entry, (*stack, name))
+                    entries.extend(expand(entry, (*stack, name)))
                 elif isinstance(entry, ConditionalSteps):
                     if entry.is_enabled():
                         for child in entry.steps:
-                            expand(child, (*stack, name))
+                            entries.extend(expand(child, (*stack, name)))
                 else:  # pragma: no cover - BuildTarget validates this
                     raise TypeError(
                         f"invalid target entry {entry!r} in {name!r}"
                     )
+            return [BuildPlanTarget(name, entries)]
 
+        plan: list[BuildPlanTarget | BuildPlanStep] = []
         for name in names:
-            expand(name, ())
-        return result
+            plan.extend(expand(name, ()))
+        return plan
+
+    def getSteps(self, names: list[str]) -> list[Step]:
+        """Expand step names and target names into executable steps."""
+        plan = self.getBuildPlan(names)
+        return [step for entry in plan for step in entry.iter_steps()]
 
     def getActions(self) -> list[Step]:
         """Compatibility alias: expand the default build target."""

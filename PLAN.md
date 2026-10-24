@@ -249,11 +249,22 @@ class BuildTarget:
     target_name: str
     target_steps: list[str | ConditionalSteps]
 
+class BuildPlanStep:
+    step_name: str
+    steps: tuple[Step, ...]
+    def iter_steps(self) -> Iterator[Step]
+
+class BuildPlanTarget:
+    target_name: str
+    entries: tuple[BuildPlanStep | BuildPlanTarget, ...]
+    def iter_steps(self) -> Iterator[Step]
+
 def build_step(name: str) -> Callable
 ```
 
 - `ConditionalSteps` 把同条件、连续的步骤合并；`getSteps()` 展开目标时每个组只求值一次条件。
 - `BuildTarget` 的条目可以是步骤名、前面定义过的目标名或 `ConditionalSteps`。
+- `BuildPlanTarget`/`BuildPlanStep` 是 `getBuildPlan()` 的解析结果，供 dry-run 显示目标层级；`iter_steps()` 可扁平化为 `Step`。
 - `@build_step` 只把名称写到方法元数据，由 `Package` 扫描注册。
 
 - `getBuildDir()` 是 fetch/copy/apply 落盘的唯一依据；本地包/本地 feed 通过 `scoped()` 定位。
@@ -279,11 +290,13 @@ class Package:
     def getBuildTarget(self, name: str) -> BuildTarget
     def getBuildTargets(self) -> tuple[BuildTarget, ...]
     def default_buildtarget(self) -> BuildTarget | None
+    def getBuildPlan(self, names: list[str]) -> list[BuildPlanTarget | BuildPlanStep]
     def getSteps(self, names: list[str]) -> list[Step]
     def getActions(self) -> list[Step]   # 兼容别名
 ```
 
 - 基类默认 `BuildTarget("准备源码", ["获取源码"])`；`@build_step("获取源码")` 返回 `src.getActions()`。
+- `getBuildPlan()` 解析目标/步骤树，条件为假时跳过整组；`getSteps()` 用 `iter_steps()` 扁平化同一棵树，二者不会出现顺序差异。
 - `getSteps()` 只接受 `list[str]`；步骤名调用工厂，目标名递归展开，`ConditionalSteps` 条件为假时整组跳过。
 - `getActions()` 取默认（最后一个）目标并调用 `getSteps([name])`，作为兼容别名保留。
 - 目标只能引用前面定义过的目标；重复/向前引用/目标名与步骤名冲突均在声明期 `ValueError`。
@@ -524,7 +537,17 @@ def main(buildable, argv=None) -> int   # 兼容别名
 - `callBuildTarget()` 提供 `--target/-t`，`choices` 为全部目标名，默认最后一个目标。
 - scope：解析绝对路径 → 实跑 `makedirs` → `ctx.scoped()`。
 - children：递归；叶子 `RECOVERABLE` 重试至多 `ctx.retries` 次。
-- dry-run 递归打印目标名与步骤，不建目录、不跑子进程；退出码 0/1/2/3。
+- dry-run 用 `getBuildPlan()` 递归打印目标层级，再打印各目标下的步骤；不建目录、不跑子进程；退出码 0/1/2/3。
+
+```text
+target 编译
+  target 配置
+    target 准备源码
+      would git fetch ...
+      would verify target x86/64 ...
+    target 更新/安装Feeds
+      would write feeds.conf ...
+```
 - 本地包 Step 进入后断言 `getBuildDir()` 等于预期目录，不符 `FATAL`。
 
 ### 5.9 示例 recipe
@@ -600,6 +623,7 @@ README 覆盖：
 | — | `ConditionalSteps(steps, *, when)` |
 | — | `@build_step("名称")` |
 | — | `Package.getBuildTarget(name) -> BuildTarget` |
+| — | `Package.getBuildPlan(names) -> list[BuildPlanTarget | BuildPlanStep]` |
 | — | `Package.getSteps(names: list[str]) -> list[Step]` |
 | `BuildCtx(未实现)` | `BuildCtx(workspace=".build", *, build_dir=None, dry_run=False, retries=3)` |
 | `Package.fetch(ctx, retries)` | `lib.executor.callBuildTarget(buildable, target_name=None, *, argv=None)` |
@@ -642,10 +666,10 @@ README 覆盖：
 | 测试文件 | 覆盖点 |
 | --- | --- |
 | `test_build.py` | `BuildCtx` scoped、`Step` scope/children、结果码；`BuildTarget`、`ConditionalSteps`、`build_step` |
-| `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压；`fetchFromZip` 下载+解压；目标组合与条件求值 |
+| `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压；`fetchFromZip` 下载+解压；目标组合、条件求值、`getBuildPlan` 层级 |
 | `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类 |
 | `test_feeds.py` | `Feed.conf_line`/commit 校验；`write_conf`（多 feed + `src-link`）；`update -a`；`install(feed, [..])` 单命令与 `-f`；`available`/`verify_commits`；索引解析与重名 |
-| `test_openwrt.py` | 四个目标与条件步骤；config 源类型/非空校验与 `prepare config` scope；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages` |
+| `test_openwrt.py` | 四个目标与条件步骤；dry-run 目标层级；config 源类型/非空校验与 `prepare config` scope；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages` |
 | `test_executor.py` | scope、children、重试、dry-run、默认/显式目标、`--target`、退出码 |
 | `test_examples.py` | 加载 recipe、`buildtarget`、导入无副作用 |
 | `test_tools_*` | git（本地 bare 仓库）、download、copy、patch、archive 解压；不联网 |
@@ -774,3 +798,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-24 | 接手方 | 新增 `PackageSourceCode.fetchUrl`（只下载文件，支持 `filename`/`sha256`）与 `OpenWrt.config`；`prepare config` 在 OpenWrt 根目录执行；修复 x86 示例的 `from_feed`/路径引用 |
 | 2026-10-24 | 接手方 | 补全 `fetchFromZip`：按扩展名解压 `.zip`/`.tar`/`.tar.gz`/`.tar.xz` 到 `dest`，新增 `lib/tools/archive.py`（路径/链接安全检查），压缩包不保留 |
 | 2026-10-24 | 接手方 | `getActions` 重构：新增 `BuildTarget`/`ConditionalSteps`/`@build_step`；`Package` 支持 `getBuildTarget`/`getSteps`；OpenWrt 声明“准备源码/更新安装Feeds/配置/编译”；executor 增加 `callBuildTarget` 与 `--target` |
+| 2026-10-24 | 接手方 | dry-run 改为基于 `getBuildPlan` 输出目标层级（`target 编译 → target 配置 → ...`），执行步骤仍由同一计划扁平化得到 |

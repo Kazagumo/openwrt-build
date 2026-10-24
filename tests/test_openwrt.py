@@ -1,7 +1,9 @@
+import io
 import os
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 from lib.build import (
     BUILD_FATAL,
@@ -9,7 +11,7 @@ from lib.build import (
     BuildCtx,
     ConditionalSteps,
 )
-from lib.executor import execute_steps
+from lib.executor import execute, execute_steps
 from lib.openwrt import (
     Feed,
     OpenWrt,
@@ -77,6 +79,25 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         self.assertEqual(
             firmware.default_buildtarget().target_name,
             "编译",
+        )
+
+    def test_dry_run_shows_target_hierarchy(self):
+        hello = self._local_package("hello")
+        firmware = make_openwrt(
+            ["dropbear", OpenWrtPackage("hello", path=hello)],
+            feeds=[Feed("luci", "https://example.com/luci.git")],
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = execute(firmware, BuildCtx(self.tmp, dry_run=True))
+        self.assertEqual(code, BUILD_SUCCESS)
+        lines = output.getvalue().splitlines()
+        self.assertIn("target 编译", lines)
+        self.assertIn("  target 配置", lines)
+        self.assertIn("    target 准备源码", lines)
+        self.assertIn("    target 更新/安装Feeds", lines)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.tmp, "src"))
         )
 
     def test_source_target_skips_empty_conditions(self):

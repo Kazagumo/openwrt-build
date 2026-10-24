@@ -12,6 +12,8 @@ from lib.build import (
     BUILD_FATAL,
     BuildCtx,
     BUILD_SUCCESS,
+    BuildPlanStep,
+    BuildPlanTarget,
     BuildResult,
     BuildTarget,
     ConditionalSteps,
@@ -403,6 +405,29 @@ class BuildTargetPackageTests(unittest.TestCase):
             ["one", "two", "three"],
         )
         self.assertEqual(package.default_buildtarget().target_name, "全部")
+
+    def test_build_plan_preserves_target_hierarchy(self):
+        package = TargetPackage()
+        plan = package.getBuildPlan(["全部"])
+        self.assertEqual(len(plan), 1)
+        self.assertIsInstance(plan[0], BuildPlanTarget)
+        self.assertEqual(plan[0].target_name, "全部")
+
+        base = plan[0].entries[0]
+        self.assertIsInstance(base, BuildPlanTarget)
+        self.assertEqual(base.target_name, "基础")
+        self.assertEqual(
+            [
+                entry.step_name
+                for entry in base.entries
+                if isinstance(entry, BuildPlanStep)
+            ],
+            ["第一步", "第二步", "第三步"],
+        )
+        self.assertEqual(
+            [step.description for step in plan[0].iter_steps()],
+            ["one", "two", "three"],
+        )
 
     def test_condition_false_skips_group(self):
         package = TargetPackage(enabled=False)

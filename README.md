@@ -67,6 +67,20 @@ ConditionalSteps(
   a single step bypasses target-level conditions.
 - `--target 准备源码` only touches the source tree; `--target 配置` runs source
   plus feeds.
+- `--dry-run` resolves the plan through `getBuildPlan()` and prints the target
+  hierarchy, not a flat step list:
+
+```text
+dry-run: target 编译, 10 steps, build dir .build/src
+target 编译
+  target 配置
+    target 准备源码
+      would git fetch ... (build_dir=...)
+      would verify target x86/64 (build_dir=...)
+    target 更新/安装Feeds
+      would write feeds.conf (build_dir=...)
+      ...
+```
 
 Everything is written under `.build/`:
 

@@ -14,6 +14,8 @@ from lib.build import (
     BUILD_FATAL,
     BUILD_SUCCESS,
     BuildCtx,
+    BuildPlanStep,
+    BuildPlanTarget,
     BuildResult,
     Step,
 )
@@ -39,6 +41,20 @@ def _dry_run_steps(steps: Iterable[Step], ctx: BuildCtx, indent: int = 0) -> Non
         if step.children:
             child_ctx = ctx.scoped(scope) if scope else ctx
             _dry_run_steps(step.children, child_ctx, indent + 1)
+
+
+def _dry_run_plan(
+    entries: Iterable[BuildPlanTarget | BuildPlanStep],
+    ctx: BuildCtx,
+    indent: int = 0,
+) -> None:
+    prefix = "  " * indent
+    for entry in entries:
+        if isinstance(entry, BuildPlanTarget):
+            print(f"{prefix}target {entry.target_name}")
+            _dry_run_plan(entry.entries, ctx, indent + 1)
+            continue
+        _dry_run_steps(entry.steps, ctx, indent)
 
 
 def _run_leaf(step: Step, ctx: BuildCtx) -> BuildResult:
@@ -113,17 +129,18 @@ def execute(buildable, ctx: BuildCtx, target_name: Optional[str] = None) -> int:
     """Execute one build target and return the process exit code."""
     try:
         target = _select_build_target(buildable, target_name)
-        steps = buildable.getSteps([target.target_name])
+        plan = buildable.getBuildPlan([target.target_name])
+        steps = [step for entry in plan for step in entry.iter_steps()]
     except (TypeError, ValueError) as exc:
         print(f"failed: {exc}", file=sys.stderr)
         return BUILD_FATAL
 
     if ctx.dry_run:
         print(
-            f"dry-run: target {target.target_name}, {len(steps)} top-level "
-            f"steps, build dir {ctx.getBuildDir()}"
+            f"dry-run: target {target.target_name}, {len(steps)} steps, "
+            f"build dir {ctx.getBuildDir()}"
         )
-        execute_steps(steps, ctx)
+        _dry_run_plan(plan, ctx)
         return BUILD_SUCCESS
 
     result = execute_steps(steps, ctx)

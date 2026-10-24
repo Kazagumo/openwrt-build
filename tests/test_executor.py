@@ -10,6 +10,8 @@ from lib.build import (
     BUILD_FATAL,
     BUILD_SUCCESS,
     BuildCtx,
+    BuildPlanStep,
+    BuildPlanTarget,
     BuildResult,
     BuildTarget,
     Step,
@@ -39,6 +41,14 @@ class DummyBuildable:
             if name not in known:
                 raise ValueError(f"unknown step or target {name!r}")
         return self.steps
+
+    def getBuildPlan(self, names):
+        return [
+            BuildPlanTarget(
+                names[0],
+                [BuildPlanStep("步骤", self.steps)],
+            )
+        ]
 
 
 class ExecutorTests(unittest.TestCase):

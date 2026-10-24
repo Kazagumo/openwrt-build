@@ -185,6 +185,39 @@ class Step:
         return self.run(ctx)
 
 
+class BuildPlanStep:
+    """A named step group in a resolved build plan."""
+
+    def __init__(self, step_name: str, steps: list[Step]) -> None:
+        self.step_name = step_name
+        self.steps = tuple(steps)
+
+    def iter_steps(self) -> Iterator[Step]:
+        yield from self.steps
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"BuildPlanStep({self.step_name!r}, {len(self.steps)} steps)"
+
+
+class BuildPlanTarget:
+    """A resolved target node with ordered child steps and target nodes."""
+
+    def __init__(
+        self,
+        target_name: str,
+        entries: list["BuildPlanStep | BuildPlanTarget"],
+    ) -> None:
+        self.target_name = target_name
+        self.entries = tuple(entries)
+
+    def iter_steps(self) -> Iterator[Step]:
+        for entry in self.entries:
+            yield from entry.iter_steps()
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"BuildPlanTarget({self.target_name!r}, {len(self.entries)} entries)"
+
+
 class BuildCtx:
     """Execution context: workspace root, current build directory, options."""
 
