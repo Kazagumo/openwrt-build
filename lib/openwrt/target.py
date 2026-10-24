@@ -6,7 +6,14 @@ import logging
 import os
 from typing import Iterable, Optional
 
-from lib.build import BuildCtx, BuildResult, Step
+from lib.build import (
+    BuildCtx,
+    BuildResult,
+    BuildTarget,
+    ConditionalSteps,
+    Step,
+    build_step,
+)
 from lib.package import Package, PackageSourceCode
 from lib.tools.git import is_tracked
 
@@ -76,6 +83,56 @@ class OpenWrt(Package):
                         f"which is not declared"
                     )
 
+        self.buildtarget = [
+            BuildTarget(
+                target_name="准备源码",
+                target_steps=[
+                    "获取源码",
+                    "校验目标",
+                    ConditionalSteps(
+                        when=self.has_config,
+                        steps=["准备配置源"],
+                    ),
+                    ConditionalSteps(
+                        when=self.has_overrides,
+                        steps=["暂存覆盖包"],
+                    ),
+                ],
+            ),
+            BuildTarget(
+                target_name="更新/安装Feeds",
+                target_steps=[
+                    ConditionalSteps(
+                        when=self.needs_feeds,
+                        steps=["写入Feeds配置", "更新Feeds"],
+                    ),
+                    ConditionalSteps(
+                        when=self.has_feeds,
+                        steps=["校验Feeds提交"],
+                    ),
+                    ConditionalSteps(
+                        when=self.has_feed_packages,
+                        steps=["安装Feeds包"],
+                    ),
+                    ConditionalSteps(
+                        when=self.has_overrides,
+                        steps=["安装覆盖包"],
+                    ),
+                    ConditionalSteps(
+                        when=self.has_normal_local_packages,
+                        steps=["准备本地包"],
+                    ),
+                    ConditionalSteps(
+                        when=self.has_packages,
+                        steps=["生成包索引", "校验包"],
+                    ),
+                ],
+            ),
+            BuildTarget("配置", ["准备源码", "更新/安装Feeds"]),
+            BuildTarget("编译", ["配置"]),
+        ]
+        self._validate_buildtargets()
+
     @staticmethod
     def _flatten(packages: Iterable) -> tuple[OpenWrtPackage, ...]:
         result: list[OpenWrtPackage] = []
@@ -119,8 +176,37 @@ class OpenWrt(Package):
             groups.setdefault((pkg.feed, pkg.override), []).append(pkg.name)
         return groups
 
-    # -- steps ---------------------------------------------------------
-    def _layout_step(self) -> Step:
+    # -- conditions ----------------------------------------------------
+    def has_config(self) -> bool:
+        return self.config is not None
+
+    def has_feeds(self) -> bool:
+        return bool(self.feeds)
+
+    def has_feed_packages(self) -> bool:
+        return bool(self.feed_packages())
+
+    def has_overrides(self) -> bool:
+        return bool(self.local_override_packages())
+
+    def has_normal_local_packages(self) -> bool:
+        return any(
+            not pkg.is_local_override() for pkg in self.local_packages()
+        )
+
+    def has_packages(self) -> bool:
+        return bool(self.packages)
+
+    def needs_feeds(self) -> bool:
+        return (
+            self.has_feeds()
+            or self.has_feed_packages()
+            or self.has_overrides()
+        )
+
+    # -- step factories ------------------------------------------------
+    @build_step("校验目标")
+    def _layout_steps(self) -> list[Step]:
         def check(ctx: BuildCtx) -> BuildResult:
             root = self._root(ctx, self.src)
             target_dir = os.path.join(root, "target", "linux", self.target)
@@ -140,56 +226,118 @@ class OpenWrt(Package):
                 )
             return BuildResult.success()
 
-        return Step(
-            f"verify target {self.target}/{self.subtarget}", check
-        )
+        return [
+            Step(f"verify target {self.target}/{self.subtarget}", check)
+        ]
 
-    def _config_step(self) -> Step:
+    @build_step("准备配置源")
+    def _config_steps(self) -> list[Step]:
         if self.config is None:
-            raise RuntimeError("config source is not configured")
-        return Step(
-            "prepare config",
-            scope=lambda ctx: self._root(ctx, self.src),
-            children=tuple(self.config.getActions()),
-        )
+            return []
+        return [
+            Step(
+                "prepare config",
+                scope=lambda ctx: self._root(ctx, self.src),
+                children=tuple(self.config.getActions()),
+            )
+        ]
 
-    def _write_conf_step(self) -> Step:
+    @build_step("暂存覆盖包")
+    def _local_override_steps(self) -> list[Step]:
+        return [
+            self._local_override_step(pkg)
+            for pkg in self.local_override_packages()
+        ]
+
+    @build_step("写入Feeds配置")
+    def _write_conf_steps(self) -> list[Step]:
         def write(ctx: BuildCtx) -> BuildResult:
             local_dir: Optional[str] = None
             if self.local_override_packages():
                 local_dir = os.path.join(ctx.getWorkspace(), "local-feeds")
             return self._feeds(ctx).write_conf(local_dir)
 
-        return Step("write feeds.conf", write)
+        return [Step("write feeds.conf", write)]
 
-    def _update_step(self) -> Step:
-        return Step("feeds update -a", lambda ctx: self._feeds(ctx).update())
+    @build_step("更新Feeds")
+    def _update_steps(self) -> list[Step]:
+        return [
+            Step("feeds update -a", lambda ctx: self._feeds(ctx).update())
+        ]
 
-    def _verify_step(self) -> Step:
-        return Step("verify pinned feed commits", lambda ctx: self._feeds(ctx).verify_commits())
+    @build_step("校验Feeds提交")
+    def _verify_steps(self) -> list[Step]:
+        return [
+            Step(
+                "verify pinned feed commits",
+                lambda ctx: self._feeds(ctx).verify_commits(),
+            )
+        ]
 
-    def _install_step(self) -> Step:
+    @build_step("安装Feeds包")
+    def _install_steps(self) -> list[Step]:
         groups = self._install_groups()
+        if not groups:
+            return []
 
         def install(ctx: BuildCtx) -> BuildResult:
             feeds = self._feeds(ctx)
             for (feed, override), names in groups.items():
-                log.info("installing %s from feed %s (override=%s)", names, feed, override)
+                log.info(
+                    "installing %s from feed %s (override=%s)",
+                    names,
+                    feed,
+                    override,
+                )
                 result = feeds.install(feed, names, override=override)
                 if result.result != 0:
                     return result
             return BuildResult.success()
 
-        return Step("feeds install declared packages", install)
+        return [Step("feeds install declared packages", install)]
 
-    def _local_override_install_step(self) -> Step:
+    @build_step("安装覆盖包")
+    def _install_overrides_steps(self) -> list[Step]:
         names = tuple(pkg.name for pkg in self.local_override_packages())
+        if not names:
+            return []
 
         def install(ctx: BuildCtx) -> BuildResult:
-            return self._feeds(ctx).install(LOCAL_FEED, names, override=True)
+            return self._feeds(ctx).install(
+                LOCAL_FEED, names, override=True
+            )
 
-        return Step(f"feeds install -f -p {LOCAL_FEED}", install)
+        return [Step(f"feeds install -f -p {LOCAL_FEED}", install)]
 
+    @build_step("准备本地包")
+    def _local_package_steps(self) -> list[Step]:
+        steps: list[Step] = []
+        for pkg in self.local_packages():
+            if pkg.is_local_override():
+                continue
+            steps.append(self._target_check_step(pkg))
+            steps.append(self._local_package_step(pkg))
+        return steps
+
+    @build_step("生成包索引")
+    def _prepare_tmpinfo_steps(self) -> list[Step]:
+        return [
+            Step(
+                "make -s prepare-tmpinfo",
+                lambda ctx: self._feeds(ctx).prepare_tmpinfo(),
+            )
+        ]
+
+    @build_step("校验包")
+    def _validate_steps(self) -> list[Step]:
+        def validate(ctx: BuildCtx) -> BuildResult:
+            return validate_packages(
+                self, self._root(ctx, self.src), ctx.getWorkspace()
+            )
+
+        return [Step("validate packages", validate)]
+
+    # -- step helpers --------------------------------------------------
     def _local_package_step(self, pkg: OpenWrtPackage) -> Step:
         def scope(ctx: BuildCtx) -> str:
             return os.path.join(
@@ -226,54 +374,6 @@ class OpenWrt(Package):
             return BuildResult.success()
 
         return Step(f"check package target {pkg.name}", check)
-
-    def _prepare_tmpinfo_step(self) -> Step:
-        return Step(
-            "make -s prepare-tmpinfo",
-            lambda ctx: self._feeds(ctx).prepare_tmpinfo(),
-        )
-
-    def _validate_step(self) -> Step:
-        def validate(ctx: BuildCtx) -> BuildResult:
-            return validate_packages(
-                self, self._root(ctx, self.src), ctx.getWorkspace()
-            )
-
-        return Step("validate packages", validate)
-
-    def getActions(self) -> list[Step]:
-        steps = super().getActions()
-        steps.append(self._layout_step())
-        if self.config is not None:
-            steps.append(self._config_step())
-
-        overrides = self.local_override_packages()
-        for pkg in overrides:
-            steps.append(self._local_override_step(pkg))
-
-        needs_feeds = bool(self.feeds) or bool(self.feed_packages()) or bool(overrides)
-
-        if needs_feeds:
-            steps.append(self._write_conf_step())
-            steps.append(self._update_step())
-            if self.feeds:
-                steps.append(self._verify_step())
-            if self.feed_packages():
-                steps.append(self._install_step())
-            if overrides:
-                steps.append(self._local_override_install_step())
-
-        for pkg in self.local_packages():
-            if pkg.is_local_override():
-                continue
-            steps.append(self._target_check_step(pkg))
-            steps.append(self._local_package_step(pkg))
-
-        if self.packages:
-            steps.append(self._prepare_tmpinfo_step())
-            steps.append(self._validate_step())
-
-        return steps
 
 
 def validate_packages(

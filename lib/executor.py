@@ -11,6 +11,7 @@ from typing import Iterable, Optional
 
 from lib.build import (
     BUILD_FAIL_RECOVERABLE,
+    BUILD_FATAL,
     BUILD_SUCCESS,
     BuildCtx,
     BuildResult,
@@ -99,23 +100,44 @@ def execute_steps(steps: Iterable[Step], ctx: BuildCtx) -> BuildResult:
     return BuildResult.success()
 
 
-def execute(buildable, ctx: BuildCtx) -> int:
-    """Execute a buildable and return the process exit code."""
-    steps = buildable.getActions()
+def _select_build_target(buildable, target_name: Optional[str]):
+    if target_name is None:
+        target = buildable.default_buildtarget()
+        if target is None:
+            raise ValueError("no build targets are declared")
+        return target
+    return buildable.getBuildTarget(target_name)
+
+
+def execute(buildable, ctx: BuildCtx, target_name: Optional[str] = None) -> int:
+    """Execute one build target and return the process exit code."""
+    try:
+        target = _select_build_target(buildable, target_name)
+        steps = buildable.getSteps([target.target_name])
+    except (TypeError, ValueError) as exc:
+        print(f"failed: {exc}", file=sys.stderr)
+        return BUILD_FATAL
+
     if ctx.dry_run:
-        print(f"dry-run: {len(steps)} top-level steps, build dir {ctx.getBuildDir()}")
+        print(
+            f"dry-run: target {target.target_name}, {len(steps)} top-level "
+            f"steps, build dir {ctx.getBuildDir()}"
+        )
         execute_steps(steps, ctx)
         return BUILD_SUCCESS
 
     result = execute_steps(steps, ctx)
     if result.result == BUILD_SUCCESS:
-        print("done")
+        print(f"done: {target.target_name}")
     else:
         print(f"failed: {result.fail_msg}", file=sys.stderr)
     return result.result
 
 
-def _parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
+def _parse_args(
+    argv: Optional[list[str]],
+    target_names: list[str],
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Prepare an OpenWrt source tree, feeds and packages."
     )
@@ -123,6 +145,16 @@ def _parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
         "--build-dir",
         default=".build",
         help="workspace directory (default: .build)",
+    )
+    target_kwargs = {}
+    if target_names:
+        target_kwargs["choices"] = target_names
+        target_kwargs["default"] = target_names[-1]
+    parser.add_argument(
+        "--target",
+        "-t",
+        help="build target to execute (default: last declared target)",
+        **target_kwargs,
     )
     parser.add_argument(
         "--dry-run",
@@ -144,16 +176,30 @@ def _parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(buildable, argv: Optional[list[str]] = None) -> int:
-    args = _parse_args(argv)
+def callBuildTarget(
+    buildable,
+    target_name: Optional[str] = None,
+    *,
+    argv: Optional[list[str]] = None,
+) -> int:
+    """Command line entry point: select and execute one build target."""
+    target_names = [
+        target.target_name for target in getattr(buildable, "buildtarget", [])
+    ]
+    args = _parse_args(argv, target_names)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(message)s",
     )
-    workspace = args.build_dir
     ctx = BuildCtx(
-        workspace,
+        args.build_dir,
         dry_run=args.dry_run,
         retries=max(0, args.retries),
     )
-    return execute(buildable, ctx)
+    selected = target_name if target_name is not None else args.target
+    return execute(buildable, ctx, selected)
+
+
+def main(buildable, argv: Optional[list[str]] = None) -> int:
+    """Compatibility wrapper for :func:`callBuildTarget`."""
+    return callBuildTarget(buildable, argv=argv)

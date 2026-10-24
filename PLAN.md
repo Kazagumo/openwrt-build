@@ -197,19 +197,12 @@ openwrt-build/
 ```text
 recipe
   └─ OpenWrt(src=..., feeds=(Feed(...),), packages=(OpenWrtPackage|str, ...))
-       └─ getActions()：
-            1. 源码 fetch/copy/patch
-            2. 目标布局校验
-            3. override 本地包落位到 <workspace>/local-feeds/<name>
-            4. 写 feeds.conf（git feeds + src-link openwrt_local）
-            5. feeds update -a（全部 feed，含未引用）
-            6. 校验固定 commit
-            7. feeds install（按 feed 批量；override 批次加 -f）
-            8. feeds install -f -p openwrt_local（本地 override 包）
-            9. 普通本地包落位到 package/<name>
-           10. make -s prepare-tmpinfo
-           11. 校验 .packageinfo（重名/来源/严格 feed 匹配）
-                 └─ executor：scope 进目录、叶子重试、dry-run 零副作用
+       └─ buildtarget = [BuildTarget(...), ...]
+            └─ callBuildTarget("编译")
+                 └─ getSteps(["编译"])
+                      ├─ 展开目标；ConditionalSteps 按条件包含/跳过
+                      ├─ 按名称调用 @build_step 步骤工厂
+                      └─ executor：scope 进目录、叶子重试、dry-run 零副作用
 ```
 
 ---
@@ -242,7 +235,26 @@ class BuildCtx:
     def getWorkspace(self) -> str
     def getBuildDir(self) -> str           # 默认 <workspace>/src
     def scoped(self, build_dir: str) -> "BuildCtx"
+
+class ConditionalSteps:
+    def __init__(self, steps: list[str], *,
+                 when: bool | Callable[[], bool] = True)
+    steps: list[str]
+    when: bool | Callable[[], bool]
+    def is_enabled(self) -> bool
+
+class BuildTarget:
+    def __init__(self, target_name: str,
+                 target_steps: list[str | ConditionalSteps])
+    target_name: str
+    target_steps: list[str | ConditionalSteps]
+
+def build_step(name: str) -> Callable
 ```
+
+- `ConditionalSteps` 把同条件、连续的步骤合并；`getSteps()` 展开目标时每个组只求值一次条件。
+- `BuildTarget` 的条目可以是步骤名、前面定义过的目标名或 `ConditionalSteps`。
+- `@build_step` 只把名称写到方法元数据，由 `Package` 扫描注册。
 
 - `getBuildDir()` 是 fetch/copy/apply 落盘的唯一依据；本地包/本地 feed 通过 `scoped()` 定位。
 - `Step.scope` 由执行器统一 `makedirs` + 切换；`Step.children` 让多步动作成组出现。
@@ -263,8 +275,19 @@ class PackageSourceCode:
 class Package:
     def __init__(self, name: str, src: PackageSourceCode | None = None,
                  *, depends: tuple[str, ...] = ())
-    def getActions(self) -> list[Step]
+    buildtarget: list[BuildTarget]
+    def getBuildTarget(self, name: str) -> BuildTarget
+    def getBuildTargets(self) -> tuple[BuildTarget, ...]
+    def default_buildtarget(self) -> BuildTarget | None
+    def getSteps(self, names: list[str]) -> list[Step]
+    def getActions(self) -> list[Step]   # 兼容别名
 ```
+
+- 基类默认 `BuildTarget("准备源码", ["获取源码"])`；`@build_step("获取源码")` 返回 `src.getActions()`。
+- `getSteps()` 只接受 `list[str]`；步骤名调用工厂，目标名递归展开，`ConditionalSteps` 条件为假时整组跳过。
+- `getActions()` 取默认（最后一个）目标并调用 `getSteps([name])`，作为兼容别名保留。
+- 目标只能引用前面定义过的目标；重复/向前引用/目标名与步骤名冲突均在声明期 `ValueError`。
+- 步骤工厂返回 `Step`、`list[Step]`、`tuple[Step, ...]` 或 `None`/`[]`；其他类型 `TypeError`。
 
 - `fetchFromGit`/`fetchFromGithub` 的 `dest` 省略时按仓库名落盘（与 `git clone <url>` 一致）；其余动作 `dest=""` 仍表示当前 build_dir（归一化为 `.`）。
 - 非空 `dest` 拒绝绝对路径、`..`、前导 `-`。
@@ -403,7 +426,14 @@ class OpenWrt(Package):
                  config: PackageSourceCode | None = None,
                  feeds: tuple[Feed, ...] = (),
                  packages: tuple[OpenWrtPackage | FeedPackages | str, ...] = ())
-    def getActions(self) -> list[Step]
+    buildtarget: list[BuildTarget]
+    def has_config(self) -> bool
+    def has_feeds(self) -> bool
+    def has_feed_packages(self) -> bool
+    def has_overrides(self) -> bool
+    def has_normal_local_packages(self) -> bool
+    def has_packages(self) -> bool
+    def needs_feeds(self) -> bool
     def feed_packages(self) -> tuple[OpenWrtPackage, ...]
     def local_packages(self) -> tuple[OpenWrtPackage, ...]
     def local_override_packages(self) -> tuple[OpenWrtPackage, ...]
@@ -415,20 +445,34 @@ class OpenWrt(Package):
 - `config` 可选；非空时必须是 `PackageSourceCode` 且至少有一个动作，否则 `TypeError` / `ValueError`。
 - config 动作使用以 OpenWrt 根目录为 `build_dir` 的 scoped `BuildCtx`；动作应产出 `<openwrt>/defconfig`（优先）或 `<openwrt>/.config`，后续生成阶段消费。
 - feeds install 按 `(feed, override)` 分组：同一组只调用一次 `Feeds.install(feed, names, override=...)`；`from_feed` 声明的组天然落入同一组。
-- `getActions()` 顺序：
-  1. **源码 Step**（`.build/src/openwrt`）；
-  2. **布局校验 Step**；
-  3. **config 源 Step**（可选）：children 为 config 源的动作，scope 为 OpenWrt 根目录；
-  4. **override 本地包 Step**：每个包 scoped 到 `<workspace>/local-feeds/<name>`，执行 fetch/copy/apply；
-  5. **写 feeds.conf Step**（声明的 git feeds + `src-link openwrt_local`）；
-  6. **feeds update -a Step**；
-  7. **commit 校验 Step**；
-  8. **feeds install Step**：按 feed 分组，每组一次调用；override 批次 `-f`；
-  9. **本地 override 安装 Step**：`install(LOCAL_FEED, names, override=True)`；
-  10. **普通本地包 Step**：scoped 到 `<openwrt>/package/<name>`；
-  11. **`make -s prepare-tmpinfo` Step**；
-  12. **包校验 Step**。
-- 只有存在 feed 包 / override 本地包 / 声明的 feed 时才执行写配置与 update；纯核心+普通本地包可跳过 feeds。
+- OpenWrt 声明四个目标：
+  - `准备源码`：`获取源码`、`校验目标`、条件性的 `准备配置源`/`暂存覆盖包`；
+  - `更新/安装Feeds`：条件性的写入/更新/校验/安装 feeds、覆盖包安装、本地包、索引与校验；
+  - `配置`：`["准备源码", "更新/安装Feeds"]`；
+  - `编译`：`["配置"]`。
+- 条件直接写在目标声明中：
+
+```python
+BuildTarget("更新/安装Feeds", [
+    ConditionalSteps(
+        when=self.needs_feeds,
+        steps=["写入Feeds配置", "更新Feeds"],
+    ),
+    ConditionalSteps(when=self.has_feeds, steps=["校验Feeds提交"]),
+    ConditionalSteps(when=self.has_feed_packages, steps=["安装Feeds包"]),
+    ConditionalSteps(when=self.has_overrides, steps=["安装覆盖包"]),
+    ConditionalSteps(
+        when=self.has_normal_local_packages,
+        steps=["准备本地包"],
+    ),
+    ConditionalSteps(when=self.has_packages, steps=["生成包索引", "校验包"]),
+])
+```
+
+- `needs_feeds` 与旧 `getActions()` 表达式一致：`has_feeds() or has_feed_packages() or has_overrides()`。
+- 条件方法无副作用；`ConditionalSteps` 展开时求值一次。
+- 直接点名单个步骤时绕过目标条目条件；通过目标名（`准备源码`/`配置`/`编译`）获得带条件的组合。
+- `OpenWrt` 不重写 `getActions()`，继承 `Package` 的兼容别名。
 - `feeds.conf` 写入位置在 OpenWrt 树内，随 `.build/` 一起丢弃。
 
 ### 5.6 校验（`OpenWrt.validate_packages`）
@@ -470,13 +514,17 @@ class OpenWrt(Package):
 
 ```python
 def execute_steps(steps, ctx) -> BuildResult
-def execute(buildable, ctx) -> int
-def main(buildable, argv=None) -> int
+def execute(buildable, ctx, target_name: str | None = None) -> int
+def callBuildTarget(buildable, target_name: str | None = None, *,
+                    argv: list[str] | None = None) -> int
+def main(buildable, argv=None) -> int   # 兼容别名
 ```
 
-- `scope`：解析绝对路径 → 实跑 `makedirs` → `ctx.scoped()`。
-- `children`：递归；叶子 `RECOVERABLE` 重试至多 `ctx.retries` 次。
-- dry-run 递归打印，不建目录、不跑子进程；退出码 0/1/2/3。
+- `execute()` 选择目标：显式 `target_name` > 默认最后一个目标；未知目标打印 `failed:` 并返回 3。
+- `callBuildTarget()` 提供 `--target/-t`，`choices` 为全部目标名，默认最后一个目标。
+- scope：解析绝对路径 → 实跑 `makedirs` → `ctx.scoped()`。
+- children：递归；叶子 `RECOVERABLE` 重试至多 `ctx.retries` 次。
+- dry-run 递归打印目标名与步骤，不建目录、不跑子进程；退出码 0/1/2/3。
 - 本地包 Step 进入后断言 `getBuildDir()` 等于预期目录，不符 `FATAL`。
 
 ### 5.9 示例 recipe
@@ -484,7 +532,7 @@ def main(buildable, argv=None) -> int
 **`examples/x86_64_generic.py`**
 
 ```python
-from lib.executor import main
+from lib.executor import callBuildTarget
 from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
 from lib.package import PackageSourceCode
 
@@ -511,7 +559,7 @@ firmware = OpenWrt(
 )
 
 if __name__ == "__main__":
-    raise SystemExit(main(firmware))
+    raise SystemExit(callBuildTarget(firmware))
 ```
 
 - `packages` feed 未被任何包引用，但仍会被 `feeds update -a` 更新。
@@ -547,9 +595,14 @@ README 覆盖：
 | — | `Feeds.install(feed, packages, *, override=False)` |
 | `packages=[Package | str]` | `packages=[OpenWrtPackage | FeedPackages | str]` |
 | `fetchFromGithub(owner, dest, repo, rev)` | `fetchFromGithub(owner, repo, dest="", *, rev)` |
-| `getActions() -> list[Callable]` | `getActions() -> list[Step]` |
+| `getActions() -> list[Callable]` | `getActions() -> list[Step]`（兼容别名） |
+| — | `BuildTarget(target_name, target_steps)` |
+| — | `ConditionalSteps(steps, *, when)` |
+| — | `@build_step("名称")` |
+| — | `Package.getBuildTarget(name) -> BuildTarget` |
+| — | `Package.getSteps(names: list[str]) -> list[Step]` |
 | `BuildCtx(未实现)` | `BuildCtx(workspace=".build", *, build_dir=None, dry_run=False, retries=3)` |
-| `Package.fetch(ctx, retries)` | `lib.executor.execute(buildable, ctx)` |
+| `Package.fetch(ctx, retries)` | `lib.executor.callBuildTarget(buildable, target_name=None, *, argv=None)` |
 
 根目录 `openwrt.py` 删除，模块移入 `lib/openwrt/`；`airpi.py` 删除（迁入 `examples/`）。
 
@@ -588,13 +641,13 @@ README 覆盖：
 
 | 测试文件 | 覆盖点 |
 | --- | --- |
-| `test_build.py` | `BuildCtx` scoped、`Step` scope/children、结果码 |
-| `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压；`fetchFromZip` 下载+解压 |
+| `test_build.py` | `BuildCtx` scoped、`Step` scope/children、结果码；`BuildTarget`、`ConditionalSteps`、`build_step` |
+| `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压；`fetchFromZip` 下载+解压；目标组合与条件求值 |
 | `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类 |
 | `test_feeds.py` | `Feed.conf_line`/commit 校验；`write_conf`（多 feed + `src-link`）；`update -a`；`install(feed, [..])` 单命令与 `-f`；`available`/`verify_commits`；索引解析与重名 |
-| `test_openwrt.py` | 动作顺序；config 源类型/非空校验与 `prepare config` scope；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages`：来源严格匹配、重名 FATAL、`package/feeds/openwrt_local` 校验 |
-| `test_executor.py` | scope、children、重试、dry-run、退出码 |
-| `test_examples.py` | 加载 recipe、Step 非空、导入无副作用 |
+| `test_openwrt.py` | 四个目标与条件步骤；config 源类型/非空校验与 `prepare config` scope；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages` |
+| `test_executor.py` | scope、children、重试、dry-run、默认/显式目标、`--target`、退出码 |
+| `test_examples.py` | 加载 recipe、`buildtarget`、导入无副作用 |
 | `test_tools_*` | git（本地 bare 仓库）、download、copy、patch、archive 解压；不联网 |
 
 - 网络/真实 `prepare-tmpinfo` 测试由 `OPENWRT_BUILD_NETWORK_TEST=1` 开启，默认跳过。
@@ -611,11 +664,13 @@ README 覆盖：
 5. `lib/openwrt/package.py`：`OpenWrtPackage`、`override`、expected source。
 6. `lib/openwrt/feeds.py`：`Feed`、`Feeds`、`write_conf`、`update -a`、`install`、索引、commit 校验。
 7. `lib/openwrt/target.py`：动作编排、本地 feed 落位、`prepare-tmpinfo`、校验。
-8. config 源：`PackageSourceCode.fetchUrl`、`OpenWrt.config`、`prepare config` Step。
-9. `lib/executor.py`。
-10. `examples/*` + `examples/packages/hello`。
-11. `README.md`。
-12. 测试与 dry-run；基线提交。
+8. `BuildTarget`/`ConditionalSteps`/`@build_step`；`Package.getBuildTarget`/`getSteps`。
+9. `OpenWrt.buildtarget` 与条件方法；步骤工厂按名称注册。
+10. config 源：`PackageSourceCode.fetchUrl`、`OpenWrt.config`、`prepare config` Step。
+11. `lib/executor.py`：`callBuildTarget`、`--target`。
+12. `examples/*` + `examples/packages/hello`。
+13. `README.md`。
+14. 测试、dry-run 与提交。
 
 ---
 
@@ -625,6 +680,8 @@ README 覆盖：
 # 本机（macOS，仅开发验证）
 python3 -m unittest discover -s tests -v
 python3 examples/x86_64_generic.py --dry-run
+python3 examples/x86_64_generic.py --dry-run --target 准备源码
+python3 examples/x86_64_generic.py --dry-run --target 配置
 git status --short
 
 # Linux 构建机
@@ -656,6 +713,7 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 - 任何重名默认 `FATAL`；只有 `override=True` 才通过 `feeds install -f` + `scan.awk` 覆盖。
 - config 源是 `PackageSourceCode`；动作在 OpenWrt 根目录执行，`fetchUrl` 只下载文件、不解压；约定产出 `<openwrt>/defconfig` 或 `.config`。
 - `fetchFromZip` 按扩展名解压 `.zip`/`.tar`/`.tar.gz`/`.tar.xz` 到 `dest`，保留归档内相对路径，不保留压缩包；绝对路径、`..`、越界链接和设备文件视为 `FATAL`。
+- `buildtarget` 统一为 `list[BuildTarget]`，默认目标为最后一个；`ConditionalSteps` 合并同条件、连续的步骤，条件方法返回 `bool`。
 
 ### 11.2 待在评审中确认
 
@@ -715,3 +773,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-23 | 接手方 | 新增 `Feed.local(name, path)`：把本地目录作为 `src-link` feed 导入；`prepare_tmpinfo` 优先使用 `gmake`；本地 feed 示例 `myfeed`/`hello2` 已端到端验证 |
 | 2026-10-24 | 接手方 | 新增 `PackageSourceCode.fetchUrl`（只下载文件，支持 `filename`/`sha256`）与 `OpenWrt.config`；`prepare config` 在 OpenWrt 根目录执行；修复 x86 示例的 `from_feed`/路径引用 |
 | 2026-10-24 | 接手方 | 补全 `fetchFromZip`：按扩展名解压 `.zip`/`.tar`/`.tar.gz`/`.tar.xz` 到 `dest`，新增 `lib/tools/archive.py`（路径/链接安全检查），压缩包不保留 |
+| 2026-10-24 | 接手方 | `getActions` 重构：新增 `BuildTarget`/`ConditionalSteps`/`@build_step`；`Package` 支持 `getBuildTarget`/`getSteps`；OpenWrt 声明“准备源码/更新安装Feeds/配置/编译”；executor 增加 `callBuildTarget` 与 `--target` |

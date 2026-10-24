@@ -21,14 +21,24 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(firmware.target, "x86")
         self.assertEqual(firmware.subtarget, "64")
         self.assertTrue(firmware.packages)
+        self.assertTrue(firmware.buildtarget)
+        self.assertEqual(
+            firmware.default_buildtarget().target_name, "编译"
+        )
         self.assertTrue(firmware.getActions())
+        self.assertIn("callBuildTarget", module.__dict__)
 
     def test_airpi_example(self):
         module = load_example("airpi_ap3000m")
         firmware = module.firmware
         self.assertEqual(firmware.target, "mediatek")
         self.assertEqual(firmware.subtarget, "filogic")
+        self.assertTrue(firmware.buildtarget)
+        self.assertEqual(
+            firmware.default_buildtarget().target_name, "编译"
+        )
         self.assertTrue(firmware.getActions())
+        self.assertIn("callBuildTarget", module.__dict__)
 
 
 if __name__ == "__main__":

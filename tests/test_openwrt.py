@@ -3,7 +3,12 @@ import shutil
 import tempfile
 import unittest
 
-from lib.build import BUILD_FATAL, BUILD_SUCCESS, BuildCtx
+from lib.build import (
+    BUILD_FATAL,
+    BUILD_SUCCESS,
+    BuildCtx,
+    ConditionalSteps,
+)
 from lib.executor import execute_steps
 from lib.openwrt import (
     Feed,
@@ -55,7 +60,173 @@ class OpenWrtDeclarationTests(unittest.TestCase):
                 return step
         raise AssertionError("config step is missing")
 
-    def test_no_config_step_without_source(self):
+    def test_build_target_names_and_composition(self):
+        firmware = make_openwrt([])
+        self.assertEqual(
+            [target.target_name for target in firmware.buildtarget],
+            ["准备源码", "更新/安装Feeds", "配置", "编译"],
+        )
+        self.assertEqual(
+            firmware.getBuildTarget("配置").target_steps,
+            ["准备源码", "更新/安装Feeds"],
+        )
+        self.assertEqual(
+            firmware.getBuildTarget("编译").target_steps,
+            ["配置"],
+        )
+        self.assertEqual(
+            firmware.default_buildtarget().target_name,
+            "编译",
+        )
+
+    def test_source_target_skips_empty_conditions(self):
+        firmware = make_openwrt([])
+        descriptions = [
+            step.description
+            for step in firmware.getSteps(["准备源码"])
+        ]
+        self.assertEqual(len(descriptions), 2)
+        self.assertTrue(descriptions[0].startswith("git fetch"))
+        self.assertEqual(descriptions[1], "verify target x86/64")
+        self.assertEqual(firmware.getSteps(["更新/安装Feeds"]), [])
+
+    def test_feeds_target_conditions(self):
+        firmware = make_openwrt(
+            [],
+            feeds=[Feed("luci", "https://example.com/luci.git")],
+        )
+        descriptions = [
+            step.description
+            for step in firmware.getSteps(["更新/安装Feeds"])
+        ]
+        self.assertEqual(
+            descriptions,
+            [
+                "write feeds.conf",
+                "feeds update -a",
+                "verify pinned feed commits",
+            ],
+        )
+        self.assertTrue(firmware.needs_feeds())
+        self.assertTrue(firmware.has_feeds())
+        self.assertFalse(firmware.has_feed_packages())
+        self.assertFalse(firmware.has_packages())
+
+    def test_local_package_conditions(self):
+        hello = self._local_package("hello")
+        firmware = make_openwrt(
+            [OpenWrtPackage("hello", path=hello)]
+        )
+        descriptions = [
+            step.description
+            for step in firmware.getSteps(["更新/安装Feeds"])
+        ]
+        self.assertIn("check package target hello", descriptions)
+        self.assertIn("prepare package hello", descriptions)
+        self.assertIn("make -s prepare-tmpinfo", descriptions)
+        self.assertIn("validate packages", descriptions)
+        self.assertNotIn("write feeds.conf", descriptions)
+        self.assertFalse(firmware.needs_feeds())
+        self.assertTrue(firmware.has_normal_local_packages())
+        self.assertTrue(firmware.has_packages())
+
+    def test_override_package_conditions(self):
+        override = self._local_package("override")
+        firmware = make_openwrt(
+            [
+                OpenWrtPackage(
+                    "override", path=override, override=True
+                )
+            ]
+        )
+        source = [
+            step.description
+            for step in firmware.getSteps(["准备源码"])
+        ]
+        self.assertIn("stage local override override", source)
+
+        feed_steps = [
+            step.description
+            for step in firmware.getSteps(["更新/安装Feeds"])
+        ]
+        self.assertIn("write feeds.conf", feed_steps)
+        self.assertIn("feeds update -a", feed_steps)
+        self.assertIn(
+            "feeds install -f -p openwrt_local", feed_steps
+        )
+        self.assertIn("make -s prepare-tmpinfo", feed_steps)
+        self.assertIn("validate packages", feed_steps)
+        self.assertNotIn("verify pinned feed commits", feed_steps)
+        self.assertNotIn("feeds install declared packages", feed_steps)
+        self.assertNotIn("check package target override", feed_steps)
+        self.assertTrue(firmware.has_overrides())
+        self.assertTrue(firmware.needs_feeds())
+        self.assertFalse(firmware.has_normal_local_packages())
+
+    def test_config_target_condition(self):
+        config = PackageSourceCode().copyFiles(
+            source=self._seed_config(), dest=""
+        )
+        firmware = make_openwrt([], config=config)
+        self.assertTrue(firmware.has_config())
+        self.assertIn(
+            "prepare config",
+            [
+                step.description
+                for step in firmware.getSteps(["准备源码"])
+            ],
+        )
+
+        without = make_openwrt([])
+        self.assertFalse(without.has_config())
+        self.assertNotIn(
+            "prepare config",
+            [
+                step.description
+                for step in without.getSteps(["准备源码"])
+            ],
+        )
+
+    def test_condition_groups_are_visible(self):
+        firmware = make_openwrt(
+            ["dropbear"],
+            feeds=[Feed("luci", "https://example.com/luci.git")],
+        )
+        target = firmware.getBuildTarget("更新/安装Feeds")
+        groups = [
+            entry
+            for entry in target.target_steps
+            if isinstance(entry, ConditionalSteps)
+        ]
+        self.assertTrue(groups)
+        self.assertEqual(
+            groups[0].steps, ["写入Feeds配置", "更新Feeds"]
+        )
+        self.assertEqual(
+            groups[0].when.__func__.__name__, "needs_feeds"
+        )
+
+    def test_config_and_compile_expand_to_same_steps(self):
+        hello = self._local_package("hello")
+        firmware = make_openwrt(
+            ["dropbear", OpenWrtPackage("hello", path=hello)],
+            feeds=[Feed("luci", "https://example.com/luci.git")],
+        )
+        config = [
+            step.description
+            for step in firmware.getSteps(["配置"])
+        ]
+        compile_steps = [
+            step.description
+            for step in firmware.getSteps(["编译"])
+        ]
+        self.assertEqual(config, compile_steps)
+        self.assertEqual(
+            config,
+            [step.description for step in firmware.getActions()],
+        )
+
+
         firmware = make_openwrt([])
         self.assertIsNone(firmware.config)
         descriptions = [step.description for step in firmware.getActions()]

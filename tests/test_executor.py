@@ -3,7 +3,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 from lib.build import (
     BUILD_FAIL_RECOVERABLE,
@@ -11,16 +11,33 @@ from lib.build import (
     BUILD_SUCCESS,
     BuildCtx,
     BuildResult,
+    BuildTarget,
     Step,
 )
-from lib.executor import execute, execute_steps, main
+from lib.executor import callBuildTarget, execute, execute_steps, main
 
 
 class DummyBuildable:
-    def __init__(self, steps):
+    def __init__(self, steps, targets=("测试",)):
         self.steps = steps
+        self.buildtarget = [
+            BuildTarget(name, ["步骤"]) for name in targets
+        ]
 
-    def getActions(self):
+    def default_buildtarget(self):
+        return self.buildtarget[-1]
+
+    def getBuildTarget(self, name):
+        for target in self.buildtarget:
+            if target.target_name == name:
+                return target
+        raise ValueError(f"unknown build target {name!r}")
+
+    def getSteps(self, names):
+        known = {"步骤"} | {target.target_name for target in self.buildtarget}
+        for name in names:
+            if name not in known:
+                raise ValueError(f"unknown step or target {name!r}")
         return self.steps
 
 
@@ -136,6 +153,59 @@ class ExecutorTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(execute(buildable, BuildCtx(self.workspace)), 3)
 
+    def test_default_target_is_the_last_one(self):
+        buildable = DummyBuildable(
+            [Step("ok", lambda ctx: BuildResult.success())],
+            targets=("甲", "乙"),
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = execute(buildable, BuildCtx(self.workspace))
+        self.assertEqual(code, 0)
+        self.assertIn("done: 乙", output.getvalue())
+
+    def test_execute_selects_explicit_target(self):
+        buildable = DummyBuildable(
+            [Step("ok", lambda ctx: BuildResult.success())],
+            targets=("甲", "乙"),
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = execute(buildable, BuildCtx(self.workspace), "甲")
+        self.assertEqual(code, 0)
+        self.assertIn("done: 甲", output.getvalue())
+
+    def test_unknown_explicit_target_is_fatal(self):
+        buildable = DummyBuildable(
+            [Step("ok", lambda ctx: BuildResult.success())]
+        )
+        error = io.StringIO()
+        with redirect_stderr(error):
+            code = execute(buildable, BuildCtx(self.workspace), "不存在")
+        self.assertEqual(code, BUILD_FATAL)
+        self.assertIn("unknown build target", error.getvalue())
+
+    def test_call_build_target_cli_selects_target(self):
+        buildable = DummyBuildable(
+            [Step("ok", lambda ctx: BuildResult.success())],
+            targets=("甲", "乙"),
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = callBuildTarget(
+                buildable,
+                argv=[
+                    "--target",
+                    "甲",
+                    "--dry-run",
+                    "--build-dir",
+                    self.workspace,
+                ],
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("target 甲", output.getvalue())
+        self.assertFalse(os.path.exists(self.workspace))
+
     def test_main_dry_run(self):
         buildable = DummyBuildable([Step("ok", lambda ctx: BuildResult.success())])
         output = io.StringIO()
@@ -144,6 +214,7 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(os.path.exists(self.workspace))
         self.assertIn("dry-run", output.getvalue())
+        self.assertIn("target 测试", output.getvalue())
 
 
 if __name__ == "__main__":

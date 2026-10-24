@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lib.executor import main
+from lib.executor import callBuildTarget
 from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
 from lib.package import PackageSourceCode
 
@@ -48,4 +48,4 @@ firmware = OpenWrt(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(firmware))
+    raise SystemExit(callBuildTarget(firmware))

@@ -47,6 +47,112 @@ class BuildResult:
         )
 
 
+class ConditionalSteps:
+    """One condition guarding an ordered group of step or target names.
+
+    ``when`` may be a bool or a zero-argument callable (typically a bound
+    method such as ``self.needs_feeds``).  It is evaluated once per
+    ``getSteps`` expansion when this entry is reached.
+    """
+
+    def __init__(
+        self,
+        steps: list[str],
+        *,
+        when: Callable[[], bool] | bool = True,
+    ) -> None:
+        if not isinstance(steps, list):
+            raise ValueError("conditional steps must be a list of names")
+        if not steps:
+            raise ValueError("conditional steps must not be empty")
+        for step in steps:
+            if not isinstance(step, str) or not step:
+                raise ValueError(
+                    f"invalid conditional step name {step!r}"
+                )
+        if not isinstance(when, bool) and not callable(when):
+            raise ValueError("conditional 'when' must be a bool or a callable")
+        self.steps = list(steps)
+        self.when = when
+
+    def is_enabled(self) -> bool:
+        """Evaluate the condition and require an actual bool result."""
+        try:
+            value = self.when() if callable(self.when) else self.when
+        except Exception as exc:  # noqa: BLE001 - reported with step context
+            raise ValueError(
+                f"condition for steps {self.steps!r} raised: {exc}"
+            ) from exc
+        if not isinstance(value, bool):
+            raise TypeError(
+                f"condition for steps {self.steps!r} must return bool, "
+                f"got {type(value).__name__}"
+            )
+        return value
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        name = getattr(self.when, "__name__", repr(self.when))
+        return f"ConditionalSteps(when={name}, steps={self.steps!r})"
+
+
+class BuildTarget:
+    """A named group of step names, target names and conditional groups."""
+
+    def __init__(
+        self,
+        target_name: str,
+        target_steps: list[str | ConditionalSteps],
+    ) -> None:
+        if not isinstance(target_name, str) or not target_name:
+            raise ValueError("build target name must not be empty")
+        if not isinstance(target_steps, list):
+            raise ValueError("build target steps must be a list")
+        if not target_steps:
+            raise ValueError("build target steps must not be empty")
+        for entry in target_steps:
+            if isinstance(entry, str):
+                if not entry:
+                    raise ValueError("build target step name must not be empty")
+            elif isinstance(entry, ConditionalSteps):
+                if not entry.steps:
+                    raise ValueError("conditional steps must not be empty")
+            else:
+                raise ValueError(
+                    f"invalid build target entry {entry!r}; "
+                    "expected a name or ConditionalSteps"
+                )
+        self.target_name = target_name
+        self.target_steps = list(target_steps)
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"BuildTarget({self.target_name!r}, "
+            f"target_steps={self.target_steps!r})"
+        )
+
+
+_BUILD_STEP_ATTR = "__build_step_name__"
+
+
+def build_step(name: str):
+    """Mark a method as a named step factory for BuildTarget declarations."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("build step name must not be empty")
+
+    def decorate(func):
+        if not callable(func):
+            raise TypeError("build_step can only decorate callables")
+        existing = getattr(func, _BUILD_STEP_ATTR, None)
+        if existing is not None and existing != name:
+            raise ValueError(
+                f"method is already registered as {existing!r}"
+            )
+        setattr(func, _BUILD_STEP_ATTR, name)
+        return func
+
+    return decorate
+
+
 class Step:
     """A deferred build action.
 

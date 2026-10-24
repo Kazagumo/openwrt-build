@@ -8,7 +8,16 @@ import unittest
 import zipfile
 from unittest import mock
 
-from lib.build import BUILD_FATAL, BuildCtx, BUILD_SUCCESS, BuildResult
+from lib.build import (
+    BUILD_FATAL,
+    BuildCtx,
+    BUILD_SUCCESS,
+    BuildResult,
+    BuildTarget,
+    ConditionalSteps,
+    Step,
+    build_step,
+)
 from lib.package import Package, PackageSourceCode
 from lib.tools import download as download_module
 
@@ -292,6 +301,166 @@ class PackageSourceCodeTests(unittest.TestCase):
             .getActions()[0]
         )
         self.assertEqual(step(ctx).result, 3)
+
+
+class TargetPackage(Package):
+    def __init__(self, enabled: bool = True, buildtarget=None) -> None:
+        super().__init__("demo")
+        self.enabled = enabled
+        self.condition_calls = 0
+        if buildtarget is None:
+            buildtarget = [
+                BuildTarget(
+                    "基础",
+                    [
+                        "第一步",
+                        ConditionalSteps(
+                            when=self.condition,
+                            steps=["第二步", "第三步"],
+                        ),
+                    ],
+                ),
+                BuildTarget("全部", ["基础"]),
+            ]
+        self.buildtarget = buildtarget
+
+    def condition(self) -> bool:
+        self.condition_calls += 1
+        return self.enabled
+
+    @build_step("第一步")
+    def _first(self):
+        return [Step("one", lambda ctx: BuildResult.success())]
+
+    @build_step("第二步")
+    def _second(self):
+        return [Step("two", lambda ctx: BuildResult.success())]
+
+    @build_step("第三步")
+    def _third(self):
+        return [Step("three", lambda ctx: BuildResult.success())]
+
+
+class DuplicateStepPackage(Package):
+    def __init__(self) -> None:
+        super().__init__("duplicate-steps")
+
+    @build_step("重复")
+    def _one(self):
+        return []
+
+    @build_step("重复")
+    def _two(self):
+        return []
+
+
+class BadFactoryPackage(Package):
+    def __init__(self) -> None:
+        super().__init__("bad-factory")
+        self.buildtarget = [BuildTarget("目标", ["坏"])]
+
+    @build_step("坏")
+    def _bad(self):
+        return 42
+
+
+class RaisingFactoryPackage(Package):
+    def __init__(self) -> None:
+        super().__init__("raising-factory")
+        self.buildtarget = [BuildTarget("目标", ["炸"])]
+
+    @build_step("炸")
+    def _boom(self):
+        raise RuntimeError("boom")
+
+
+class BuildTargetPackageTests(unittest.TestCase):
+    def test_base_package_default_target(self):
+        package = Package("hello")
+        self.assertEqual(
+            [target.target_name for target in package.getBuildTargets()],
+            ["准备源码"],
+        )
+        self.assertEqual(package.default_buildtarget().target_name, "准备源码")
+        self.assertEqual(package.getSteps(["准备源码"]), [])
+        self.assertIs(
+            package.getBuildTarget("准备源码"),
+            package.buildtarget[0],
+        )
+
+    def test_composition_and_condition_true(self):
+        package = TargetPackage()
+        self.assertEqual(
+            [step.description for step in package.getSteps(["基础"])],
+            ["one", "two", "three"],
+        )
+        self.assertEqual(
+            [step.description for step in package.getSteps(["全部"])],
+            ["one", "two", "three"],
+        )
+        self.assertEqual(
+            [step.description for step in package.getActions()],
+            ["one", "two", "three"],
+        )
+        self.assertEqual(package.default_buildtarget().target_name, "全部")
+
+    def test_condition_false_skips_group(self):
+        package = TargetPackage(enabled=False)
+        self.assertEqual(
+            [step.description for step in package.getSteps(["全部"])],
+            ["one"],
+        )
+        self.assertEqual(package.condition_calls, 1)
+
+    def test_condition_is_evaluated_once_per_group(self):
+        package = TargetPackage()
+        package.getSteps(["全部"])
+        self.assertEqual(package.condition_calls, 1)
+
+    def test_get_steps_requires_a_list(self):
+        package = TargetPackage()
+        with self.assertRaises(ValueError):
+            package.getSteps("基础")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            package.getSteps(("基础",))  # type: ignore[arg-type]
+
+    def test_unknown_target_and_step(self):
+        package = TargetPackage()
+        with self.assertRaises(ValueError):
+            package.getBuildTarget("不存在")
+        with self.assertRaises(ValueError):
+            package.getSteps(["不存在"])
+
+    def test_invalid_buildtargets_are_rejected(self):
+        cases = [
+            [BuildTarget("A", ["不存在"])],
+            [BuildTarget("A", ["B"]), BuildTarget("B", ["第一步"])],
+            [BuildTarget("A", ["A"])],
+            [
+                BuildTarget("A", ["第一步"]),
+                BuildTarget("A", ["第一步"]),
+            ],
+            [BuildTarget("第一步", ["第一步"])],
+        ]
+        for buildtarget in cases:
+            with self.subTest(buildtarget=buildtarget):
+                package = TargetPackage(buildtarget=buildtarget)
+                with self.assertRaises(ValueError):
+                    package.getSteps([])
+
+    def test_duplicate_step_names_are_rejected(self):
+        with self.assertRaises(ValueError):
+            DuplicateStepPackage()
+
+    def test_bad_factory_return_is_rejected(self):
+        package = BadFactoryPackage()
+        with self.assertRaises(TypeError):
+            package.getSteps(["目标"])
+
+    def test_factory_exception_is_reported(self):
+        package = RaisingFactoryPackage()
+        with self.assertRaises(ValueError):
+            package.getSteps(["目标"])
 
 
 class PackageTests(unittest.TestCase):

@@ -21,12 +21,52 @@ run `make -j` yet.
 # Print the plan without creating anything
 python3 examples/x86_64_generic.py --dry-run
 
-# Fetch OpenWrt, update all feeds, install declared packages, validate
+# Run the default target (the last declared one: 编译)
 python3 examples/x86_64_generic.py
+
+# Only prepare the OpenWrt source tree
+python3 examples/x86_64_generic.py --target 准备源码
 ```
 
 Run the commands from the repository root: relative `path=` values in recipes
 are resolved against the current directory.
+
+## Build targets
+
+A buildable declares `buildtarget: list[BuildTarget]`. Each target combines
+named steps (declared with `@build_step("名称")`) and previously declared
+targets:
+
+```python
+BuildTarget("配置", ["准备源码", "更新/安装Feeds"]),
+BuildTarget("编译", ["配置"]),
+```
+
+OpenWrt currently declares:
+
+| Target | Contents |
+| --- | --- |
+| `准备源码` | 获取源码、校验目标、config 源、override 包暂存 |
+| `更新/安装Feeds` | feeds 写入/更新/安装、本地包、包索引与校验 |
+| `配置` | `准备源码` + `更新/安装Feeds` |
+| `编译` | `配置`（目前没有额外编译步骤） |
+
+- The default target is the last declared one (`编译`).
+- `--target/-t` selects a target explicitly.
+- Conditions are part of the target declaration, not hidden in step code:
+
+```python
+ConditionalSteps(
+    when=self.needs_feeds,
+    steps=["写入Feeds配置", "更新Feeds"],
+)
+```
+
+  The condition is evaluated once when the target is expanded; false skips the
+  whole group. `getSteps(["准备源码"])` expands a target, while directly naming
+  a single step bypasses target-level conditions.
+- `--target 准备源码` only touches the source tree; `--target 配置` runs source
+  plus feeds.
 
 Everything is written under `.build/`:
 
@@ -159,12 +199,12 @@ required.
 
 ```text
 lib/
-├── build.py                 # BuildCtx, Step, BuildResult
-├── executor.py              # retries, dry-run, CLI
-├── package.py               # PackageSourceCode, Package
+├── build.py                 # BuildCtx, Step, BuildTarget, ConditionalSteps
+├── executor.py              # retries, dry-run, target selection, CLI
+├── package.py               # PackageSourceCode, Package, buildtarget
 ├── tools/                   # git, download, copy, patch, archive
 └── openwrt/
-    ├── target.py            # OpenWrt target and validation
+    ├── target.py            # OpenWrt target, conditions and validation
     ├── package.py           # OpenWrtPackage, FeedPackages
     └── feeds.py             # Feed, Feeds, PackageIndex
 ```

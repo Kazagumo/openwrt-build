@@ -7,7 +7,15 @@ import shutil
 import tempfile
 from typing import Callable, Optional
 
-from lib.build import BUILD_SUCCESS, BuildCtx, BuildResult, Step
+from lib.build import (
+    BUILD_SUCCESS,
+    BuildCtx,
+    BuildResult,
+    BuildTarget,
+    ConditionalSteps,
+    Step,
+    build_step,
+)
 from lib.tools.archive import archive_kind, extract_archive
 from lib.tools.copy import copy_tree_overlay, remove_path
 from lib.tools.download import download_file, filename_from_url
@@ -329,7 +337,7 @@ class PackageSourceCode:
 
 
 class Package:
-    """A named source package."""
+    """A named source package with named build targets and step factories."""
 
     def __init__(
         self,
@@ -345,8 +353,172 @@ class Package:
         self.name = name
         self.src = src
         self.depends = tuple(depends)
+        self.buildtarget: list[BuildTarget] = [
+            BuildTarget("准备源码", ["获取源码"])
+        ]
+        self._validate_buildtargets()
 
-    def getActions(self) -> list[Step]:
+    @build_step("获取源码")
+    def _source_steps(self) -> list[Step]:
         if self.src is None:
             return []
         return self.src.getActions()
+
+    # -- build targets -------------------------------------------------
+    def getBuildTargets(self) -> tuple[BuildTarget, ...]:
+        self._validate_buildtargets()
+        return tuple(self.buildtarget)
+
+    def getBuildTarget(self, name: str) -> BuildTarget:
+        if not isinstance(name, str) or not name:
+            raise ValueError("build target name must not be empty")
+        self._validate_buildtargets()
+        for target in self.buildtarget:
+            if target.target_name == name:
+                return target
+        available = ", ".join(target.target_name for target in self.buildtarget)
+        raise ValueError(
+            f"unknown build target {name!r}; available: {available}"
+        )
+
+    def default_buildtarget(self) -> Optional[BuildTarget]:
+        if not self.buildtarget:
+            return None
+        return self.buildtarget[-1]
+
+    def getSteps(self, names: list[str]) -> list[Step]:
+        """Expand step names and target names into executable steps."""
+        if not isinstance(names, list):
+            raise ValueError("steps must be a list of step or target names")
+
+        self._validate_buildtargets()
+        registry = self._step_registry()
+        targets = {
+            target.target_name: target for target in self.buildtarget
+        }
+        result: list[Step] = []
+
+        def expand(name: str, stack: tuple[str, ...]) -> None:
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"invalid step or target name {name!r}")
+            if name in stack:
+                chain = " -> ".join((*stack, name))
+                raise ValueError(f"cyclic build target reference: {chain}")
+            if name in registry:
+                result.extend(self._factory_steps(name, registry[name]))
+                return
+
+            target = targets.get(name)
+            if target is None:
+                available = sorted(set(registry) | set(targets))
+                raise ValueError(
+                    f"unknown step or target {name!r}; "
+                    f"available: {', '.join(available)}"
+                )
+
+            for entry in target.target_steps:
+                if isinstance(entry, str):
+                    expand(entry, (*stack, name))
+                elif isinstance(entry, ConditionalSteps):
+                    if entry.is_enabled():
+                        for child in entry.steps:
+                            expand(child, (*stack, name))
+                else:  # pragma: no cover - BuildTarget validates this
+                    raise TypeError(
+                        f"invalid target entry {entry!r} in {name!r}"
+                    )
+
+        for name in names:
+            expand(name, ())
+        return result
+
+    def getActions(self) -> list[Step]:
+        """Compatibility alias: expand the default build target."""
+        target = self.default_buildtarget()
+        if target is None:
+            return []
+        return self.getSteps([target.target_name])
+
+    # -- internals -----------------------------------------------------
+    def _step_registry(self) -> dict[str, Callable[[], object]]:
+        registry: dict[str, Callable[[], object]] = {}
+        for attribute in dir(type(self)):
+            member = getattr(type(self), attribute)
+            func = getattr(member, "__func__", member)
+            name = getattr(func, "__build_step_name__", None)
+            if name is None:
+                continue
+            if name in registry:
+                raise ValueError(f"duplicate build step name {name!r}")
+            registry[name] = getattr(self, attribute)
+        return registry
+
+    def _factory_steps(
+        self,
+        name: str,
+        factory: Callable[[], object],
+    ) -> list[Step]:
+        try:
+            produced = factory()
+        except Exception as exc:  # noqa: BLE001 - annotated with step name
+            raise ValueError(f"build step {name!r} failed: {exc}") from exc
+
+        if produced is None:
+            return []
+        if isinstance(produced, Step):
+            return [produced]
+        if isinstance(produced, (list, tuple)):
+            steps = list(produced)
+            for step in steps:
+                if not isinstance(step, Step):
+                    raise TypeError(
+                        f"build step {name!r} returned non-Step {step!r}"
+                    )
+            return steps
+        raise TypeError(
+            f"build step {name!r} must return Step, list[Step], tuple[Step, ...] "
+            f"or None, got {type(produced).__name__}"
+        )
+
+    def _validate_buildtargets(self) -> None:
+        if not isinstance(self.buildtarget, list):
+            raise ValueError("buildtarget must be a list of BuildTarget")
+        registry = self._step_registry()
+        target_names: set[str] = set()
+        seen_targets: set[str] = set()
+
+        for target in self.buildtarget:
+            if not isinstance(target, BuildTarget):
+                raise ValueError(
+                    f"buildtarget entries must be BuildTarget, got {target!r}"
+                )
+            if target.target_name in target_names:
+                raise ValueError(
+                    f"duplicate build target {target.target_name!r}"
+                )
+            if target.target_name in registry:
+                raise ValueError(
+                    f"build target {target.target_name!r} conflicts with "
+                    "a build step name"
+                )
+            target_names.add(target.target_name)
+
+            for entry in target.target_steps:
+                if isinstance(entry, ConditionalSteps):
+                    names = entry.steps
+                else:
+                    names = [entry]
+                for name in names:
+                    if name in registry or name in seen_targets:
+                        continue
+                    if name in target_names:
+                        raise ValueError(
+                            f"build target {target.target_name!r} cannot "
+                            f"reference itself"
+                        )
+                    raise ValueError(
+                        f"build target {target.target_name!r} references "
+                        f"unknown or forward step/target {name!r}"
+                    )
+
+            seen_targets.add(target.target_name)
