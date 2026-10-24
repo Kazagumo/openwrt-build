@@ -251,6 +251,7 @@ required.
 
 ```text
 lib/
+├── arguments.py             # ArgumentValidator (single-method argument checks)
 ├── build.py                 # BuildCtx, Step, BuildTarget, ConditionalSteps
 ├── executor.py              # retries, dry-run, target selection, CLI
 ├── package.py               # PackageSourceCode, Package, buildtarget

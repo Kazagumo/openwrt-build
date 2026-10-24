@@ -162,6 +162,7 @@ openwrt-build/
 │   └── packages/hello/Makefile
 ├── lib/
 │   ├── __init__.py
+│   ├── arguments.py                 # ArgumentValidator（统一参数校验）
 │   ├── build.py                     # 结果码、BuildResult、Step、BuildCtx（scoped）
 │   ├── executor.py                  # 执行 + 重试 + argparse
 │   ├── package.py                   # PackageSourceCode、Package
@@ -277,6 +278,32 @@ def build_step(name: str) -> Callable
 
 - `getBuildDir()` 是 fetch/copy/apply 落盘的唯一依据；本地包/本地 feed 通过 `scoped()` 定位。
 - `Step.scope` 由执行器统一 `makedirs` + 切换；`Step.children` 让多步动作成组出现。
+
+### 5.1.1 参数校验：`lib/arguments.py`
+
+```python
+class ArgumentValidator:
+    def validate(
+        self,
+        value: object,
+        name: str,
+        expected: type | tuple[type, ...] | None = None,
+        *,
+        optional: bool = False,
+        non_empty: bool = False,
+        choices: Sequence[object] | None = None,
+        pattern: str | re.Pattern[str] | None = None,
+        item: type | tuple[type, ...] | None = None,
+        unique: bool = False,
+        directory: bool = False,
+        error: type[Exception] = ValueError,
+    ) -> object
+```
+
+- 只有 `validate` 一个公开方法；期望类型作为 `expected` 参数传入，不再为 `str`/`bool`/`int`/`list` 分别建方法。
+- `optional` 接受 `None`；`non_empty` 拒绝空串/空列表；`choices`/`pattern` 做枚举与正则；`item`/`unique` 校验列表元素；`directory` 校验目录并返回绝对路径。
+- 默认 `ValueError`，类型不匹配需要 `TypeError` 时由调用方传 `error=TypeError`。
+- 跨字段约束（互斥、依赖、保留名、`src` 是否有动作等）仍留在调用点。
 
 ### 5.2 通用源码包：`lib/package.py`
 
@@ -880,3 +907,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-24 | 接手方 | 实现配置阶段：config 源在 `<workspace>/config` 暂存并自动选择单文件/`defconfig`/`.config` 重命名为 `.config`；生成 target/profile/package 配置、package `config=` 与 `extraConfig`；`make defconfig`、校验与 `config.diff` |
 | 2026-10-24 | 接手方 | 提取 `config.py`/`feeds.py` 重复的 make 调用与进程执行逻辑到 `lib/tools/make.py`（`find_make`、`run_make`、`run_command`、`command_error_detail`、`gnu_make_env`），行为与超时不变 |
 | 2026-10-24 | 接手方 | 按反馈：所有外部命令执行、超时/缺失程序处理、错误文案与 PATH 查找统一到 `lib/tools/run.py`（`run`、`failure_reason`、`error_detail`、`find_program`、`missing_result`）；git/download/make 不再直接调用 `subprocess` |
+| 2026-10-24 | 接手方 | 新增 `lib/arguments.py` 的单方法 `ArgumentValidator`（类型原型作为参数，配合 `optional`/`non_empty`/`choices`/`pattern`/`item`/`unique`/`directory`），替换 `build`、`package`、`openwrt` 模块中重复的参数检查 |

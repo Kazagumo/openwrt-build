@@ -13,14 +13,24 @@ OPENWRT_REV = "a25fb079b1463cd5d7d69c6d9a1c28d873291ebb"
 dirpath = os.path.dirname(os.path.abspath(__file__))
 
 firmware = OpenWrt(
-    src=PackageSourceCode().fetchFromGithub(
-        owner="openwrt",
-        repo="openwrt",
-        rev=OPENWRT_REV,
-    ),
+    src=PackageSourceCode() \
+        .fetchFromGithub (
+            owner="openwrt",
+            repo="openwrt",
+            rev=OPENWRT_REV,
+        ) \
+        .copyFiles (
+            source = os.path.join(dirpath, "x86_64_generic.py"),
+            dest="test"
+        ),
     target="x86",
     subtarget="64",
     profile="Generic",
+    config=PackageSourceCode() \
+        .fetchUrl (
+            url = "https://archive.openwrt.org/releases/25.12.5/targets/x86/64/config.buildinfo",
+            sha256 = "9092f5ba1fe29a6710df60ffff57893d994581d83aa8be530176b59127ce0685"
+        ),
     # Stage a seed config in the OpenWrt root (fetchUrl only downloads):
     # config=PackageSourceCode().fetchUrl(
     #     "https://example.com/x86_64_generic_defconfig",

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass
 from typing import Optional
 
+from lib.arguments import ArgumentValidator
 from lib.package import Package, PackageSourceCode
 
 from .feeds import LOCAL_FEED, PackageIndex, _validate_feed_name
@@ -15,11 +15,82 @@ _PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
 
 
 def _validate_package_name(name: str) -> str:
-    if not name or not isinstance(name, str):
-        raise ValueError("package name must not be empty")
-    if not _PACKAGE_NAME_RE.match(name):
-        raise ValueError(f"invalid package name {name!r}")
-    return name
+    return ArgumentValidator().validate(
+        name,
+        "package name",
+        str,
+        non_empty=True,
+        pattern=_PACKAGE_NAME_RE,
+    )
+
+
+def _validate_openwrt_package_args(
+    name: str,
+    src: Optional[PackageSourceCode],
+    *,
+    feed: Optional[str],
+    path: Optional[str],
+    override: bool,
+    config: str,
+) -> tuple[str, Optional[PackageSourceCode], Optional[str]]:
+    """Validate ``OpenWrtPackage`` arguments and normalize the source.
+
+    Returns ``(name, src, feed)``; a ``path`` is turned into a copy action so
+    the constructor only has to assign the result.
+    """
+    validator = ArgumentValidator()
+    validator.validate(override, "override", bool)
+    validator.validate(config, "config", str, error=TypeError)
+
+    provided = sum(value is not None for value in (src, path, feed))
+    if provided > 1:
+        raise ValueError(
+            f"package {name!r}: src, path and feed are mutually exclusive"
+        )
+
+    src = validator.validate(
+        src, "src", PackageSourceCode, optional=True, error=TypeError
+    )
+    if path is not None:
+        path_abs = validator.validate(path, "path", str, directory=True)
+        src = PackageSourceCode().copyFiles(source=path_abs, dest="")
+    if feed is not None:
+        feed = _validate_feed_name(feed, allow_local=False)
+
+    if src is not None and not src.getActions():
+        raise ValueError(f"package {name!r}: src has no actions")
+
+    name = _validate_package_name(name)
+    if src is None and path is None and feed is None and override:
+        raise ValueError(
+            f"package {name!r}: override requires src, path or feed"
+        )
+    return name, src, feed
+
+
+def _validate_feed_packages_args(
+    feed: str,
+    packages: list[str],
+    *,
+    override: bool,
+) -> tuple[str, list[str]]:
+    """Validate ``FeedPackages`` arguments; return normalized copies."""
+    validator = ArgumentValidator()
+    feed = _validate_feed_name(feed, allow_local=False)
+    packages = list(
+        validator.validate(
+            packages,
+            f"packages for feed {feed!r}",
+            list,
+            item=str,
+            non_empty=True,
+            unique=True,
+        )
+    )
+    for name in packages:
+        _validate_package_name(name)
+    validator.validate(override, "override", bool)
+    return feed, packages
 
 
 @dataclass(frozen=True)
@@ -52,45 +123,20 @@ class OpenWrtPackage(Package):
         override: bool = False,
         config: str = "",
     ) -> None:
-        if not isinstance(override, bool):
-            raise ValueError("override must be a bool")
-        if not isinstance(config, str):
-            raise TypeError("config must be a string")
-
-        provided = sum(value is not None for value in (src, path, feed))
-        if provided > 1:
-            raise ValueError(
-                f"package {name!r}: src, path and feed are mutually exclusive"
-            )
-
-        if src is not None and not isinstance(src, PackageSourceCode):
-            raise TypeError("src must be a PackageSourceCode")
-        if path is not None:
-            if not path:
-                raise ValueError("path must not be empty")
-            path_abs = os.path.abspath(path)
-            if not os.path.isdir(path_abs):
-                raise ValueError(
-                    f"package {name!r}: path {path_abs!r} is not a directory"
-                )
-            src = PackageSourceCode().copyFiles(source=path_abs, dest="")
-        if feed is not None:
-            feed = _validate_feed_name(feed, allow_local=False)
-
-        if src is not None and not src.getActions():
-            raise ValueError(f"package {name!r}: src has no actions")
-
-        super().__init__(_validate_package_name(name), src)
+        name, src, feed = _validate_openwrt_package_args(
+            name,
+            src,
+            feed=feed,
+            path=path,
+            override=override,
+            config=config,
+        )
+        super().__init__(name, src)
 
         self.feed = feed
         self.path = path
         self.override = override
         self.config = config
-
-        if self.kind == "auto" and override:
-            raise ValueError(
-                f"package {name!r}: override requires src, path or feed"
-            )
 
     @property
     def kind(self) -> str:
@@ -156,24 +202,15 @@ class FeedPackages:
     def __init__(
         self,
         feed: str,
-        names: list[str],
+        packages: list[str],
         *,
         override: bool = False,
     ) -> None:
-        self.feed = _validate_feed_name(feed, allow_local=False)
-        if not isinstance(names, list):
-            raise ValueError(
-                f"names for feed {feed!r} must be a list of package names"
-            )
-        if not names:
-            raise ValueError(f"no packages declared for feed {feed!r}")
-        for name in names:
-            _validate_package_name(name)
-        if len(set(names)) != len(names):
-            raise ValueError(f"duplicate package names in feed group {feed!r}")
-        if not isinstance(override, bool):
-            raise ValueError("override must be a bool")
-        self.names = list(names)
+        feed, packages = _validate_feed_packages_args(
+            feed, packages, override=override
+        )
+        self.feed = feed
+        self.names = packages
         self.override = override
 
     def expand(self) -> tuple[OpenWrtPackage, ...]:

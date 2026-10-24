@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
+from lib.arguments import ArgumentValidator
 from lib.build import BuildResult
 from lib.tools import make as make_tools
 from lib.tools import run as run_tools
@@ -25,10 +26,13 @@ INSTALL_TIMEOUT = 1800
 
 
 def _validate_feed_name(name: str, *, allow_local: bool = True) -> str:
-    if not name or not isinstance(name, str):
-        raise ValueError("feed name must not be empty")
-    if not _FEED_NAME_RE.match(name):
-        raise ValueError(f"invalid feed name {name!r}")
+    name = ArgumentValidator().validate(
+        name,
+        "feed name",
+        str,
+        non_empty=True,
+        pattern=_FEED_NAME_RE,
+    )
     if not allow_local and name == LOCAL_FEED:
         raise ValueError(f"feed name {LOCAL_FEED!r} is reserved")
     return name
@@ -50,29 +54,29 @@ class Feed:
         commit: str = "",
         type: str = "src-git",
     ) -> None:
+        validator = ArgumentValidator()
         self.name = _validate_feed_name(name, allow_local=False)
-        if type not in ("src-git", "src-link"):
-            raise ValueError(
-                f"unsupported feed type {type!r} (use src-git or src-link)"
-            )
-        if not url or any(ch.isspace() for ch in url):
-            raise ValueError(f"invalid feed source {url!r}")
+        validator.validate(
+            type, "feed type", str, choices=("src-git", "src-link")
+        )
+        validator.validate(
+            url, "feed source", str, non_empty=True, pattern=r"\S+"
+        )
 
         if type == "src-link":
             if commit:
                 raise ValueError("commit is not supported for src-link feeds")
-            path = os.path.abspath(url)
-            if not os.path.isdir(path):
-                raise ValueError(
-                    f"local feed {name!r} path {path!r} is not a directory"
-                )
+            path = validator.validate(
+                url, "feed path", str, directory=True
+            )
             self.url = path
             self.commit = ""
             self.type = type
             return
 
-        if commit and not re.match(r"^[0-9a-fA-F]{7,40}$", commit):
-            raise ValueError(f"invalid commit {commit!r}")
+        validator.validate(
+            commit, "commit", str, pattern=r"[0-9a-fA-F]{7,40}"
+        )
         self.url = url
         self.commit = commit
         self.type = type
@@ -169,12 +173,32 @@ class Feeds:
         workspace: str,
         declared: Iterable[Feed] = (),
     ) -> None:
-        self.openwrt_root = os.path.abspath(openwrt_root)
-        self.workspace = os.path.abspath(workspace)
+        validator = ArgumentValidator()
+        self.openwrt_root = os.path.abspath(
+            validator.validate(
+                openwrt_root, "openwrt root", str, non_empty=True
+            )
+        )
+        self.workspace = os.path.abspath(
+            validator.validate(
+                workspace, "workspace", str, non_empty=True
+            )
+        )
+        declared = validator.validate(
+            list(declared),
+            "feed declarations",
+            list,
+            item=Feed,
+            error=TypeError,
+        )
         self.declared = tuple(declared)
-        names = [feed.name for feed in self.declared]
-        if len(names) != len(set(names)):
-            raise ValueError("duplicate feed declarations")
+        names = validator.validate(
+            [feed.name for feed in self.declared],
+            "feed names",
+            list,
+            item=str,
+            unique=True,
+        )
         if LOCAL_FEED in names:
             raise ValueError(f"feed name {LOCAL_FEED!r} is reserved")
 

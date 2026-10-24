@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from typing import Callable, Iterator, Optional
 
+from lib.arguments import ArgumentValidator
+
 BUILD_SUCCESS = 0
 BUILD_FAIL_RECOVERABLE = 1      # retry the current step
 BUILD_FAIL_UNRECOVERABLE = 2    # fix the recipe, then rerun the task
@@ -61,18 +63,19 @@ class ConditionalSteps:
         *,
         when: Callable[[], bool] | bool = True,
     ) -> None:
-        if not isinstance(steps, list):
-            raise ValueError("conditional steps must be a list of names")
-        if not steps:
-            raise ValueError("conditional steps must not be empty")
+        validator = ArgumentValidator()
+        steps = list(
+            validator.validate(
+                steps, "conditional steps", list, item=str, non_empty=True
+            )
+        )
         for step in steps:
-            if not isinstance(step, str) or not step:
-                raise ValueError(
-                    f"invalid conditional step name {step!r}"
-                )
+            validator.validate(
+                step, "conditional step name", str, non_empty=True
+            )
         if not isinstance(when, bool) and not callable(when):
             raise ValueError("conditional 'when' must be a bool or a callable")
-        self.steps = list(steps)
+        self.steps = steps
         self.when = when
 
     def is_enabled(self) -> bool:
@@ -103,26 +106,26 @@ class BuildTarget:
         target_name: str,
         target_steps: list[str | ConditionalSteps],
     ) -> None:
-        if not isinstance(target_name, str) or not target_name:
-            raise ValueError("build target name must not be empty")
-        if not isinstance(target_steps, list):
-            raise ValueError("build target steps must be a list")
-        if not target_steps:
-            raise ValueError("build target steps must not be empty")
-        for entry in target_steps:
+        validator = ArgumentValidator()
+        validator.validate(
+            target_name, "build target name", str, non_empty=True
+        )
+        entries = list(
+            validator.validate(
+                target_steps,
+                "build target steps",
+                list,
+                item=(str, ConditionalSteps),
+                non_empty=True,
+            )
+        )
+        for entry in entries:
             if isinstance(entry, str):
-                if not entry:
-                    raise ValueError("build target step name must not be empty")
-            elif isinstance(entry, ConditionalSteps):
-                if not entry.steps:
-                    raise ValueError("conditional steps must not be empty")
-            else:
-                raise ValueError(
-                    f"invalid build target entry {entry!r}; "
-                    "expected a name or ConditionalSteps"
+                validator.validate(
+                    entry, "build target step name", str, non_empty=True
                 )
         self.target_name = target_name
-        self.target_steps = list(target_steps)
+        self.target_steps = entries
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return (
@@ -136,8 +139,9 @@ _BUILD_STEP_ATTR = "__build_step_name__"
 
 def build_step(name: str):
     """Mark a method as a named step factory for BuildTarget declarations."""
-    if not isinstance(name, str) or not name:
-        raise ValueError("build step name must not be empty")
+    ArgumentValidator().validate(
+        name, "build step name", str, non_empty=True
+    )
 
     def decorate(func):
         if not callable(func):
@@ -170,8 +174,9 @@ class Step:
         scope: Optional[Callable[["BuildCtx"], str]] = None,
         children: tuple["Step", ...] = (),
     ) -> None:
-        if not description:
-            raise ValueError("step description must not be empty")
+        ArgumentValidator().validate(
+            description, "step description", str, non_empty=True
+        )
         if run is None and not children:
             raise ValueError(f"step {description!r} has no action")
         self.description = description
@@ -235,8 +240,9 @@ class BuildCtx:
         dry_run: bool = False,
         retries: int = 3,
     ) -> None:
-        if not workspace:
-            raise ValueError("workspace must not be empty")
+        validator = ArgumentValidator()
+        validator.validate(workspace, "workspace", str, non_empty=True)
+        validator.validate(retries, "retries", int)
         if retries < 0:
             raise ValueError("retries must not be negative")
 
@@ -256,8 +262,9 @@ class BuildCtx:
 
     def scoped(self, build_dir: str) -> "BuildCtx":
         """Return a new context whose build directory is ``build_dir``."""
-        if not build_dir:
-            raise ValueError("build_dir must not be empty")
+        ArgumentValidator().validate(
+            build_dir, "build_dir", str, non_empty=True
+        )
         if not os.path.isabs(build_dir):
             build_dir = os.path.join(self._build_dir, build_dir)
         return BuildCtx(

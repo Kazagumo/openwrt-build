@@ -28,6 +28,7 @@ firmware = OpenWrt(
     feeds=(
         Feed("packages", "https://git.openwrt.org/feed/packages.git"),
         Feed("luci", "https://git.openwrt.org/project/luci.git"),
+        Feed.local("vendor","./vendor")
     ),
     packages=(
         OpenWrtPackage("dropbear"),

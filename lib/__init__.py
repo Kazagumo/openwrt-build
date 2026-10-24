@@ -1,3 +1,3 @@
 """Package marker for the build framework."""
 
-__all__ = ["build", "executor", "package", "openwrt"]
+__all__ = ["arguments", "build", "executor", "package", "openwrt"]

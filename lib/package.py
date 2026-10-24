@@ -7,6 +7,7 @@ import shutil
 import tempfile
 from typing import Callable, Optional
 
+from lib.arguments import ArgumentValidator
 from lib.build import (
     BUILD_SUCCESS,
     BuildCtx,
@@ -38,8 +39,7 @@ def _relative_dest(dest: str) -> str:
     """
     if dest is None:
         dest = ""
-    if not isinstance(dest, str):
-        raise ValueError(f"dest must be a string, got {type(dest).__name__}")
+    dest = ArgumentValidator().validate(dest, "dest", str)
 
     if os.path.isabs(dest):
         raise ValueError(f"dest must be a relative path, got {dest!r}")
@@ -61,40 +61,28 @@ def _relative_dest(dest: str) -> str:
 
 def _validate_filename(filename: str) -> str:
     """Validate a local file name for a downloaded file."""
-    if not isinstance(filename, str):
-        raise ValueError(
-            f"filename must be a string, got {type(filename).__name__}"
-        )
-    if not filename or filename in (os.curdir, os.pardir):
-        raise ValueError(f"invalid filename {filename!r}")
-    if (
-        os.path.basename(filename) != filename
-        or os.sep in filename
-        or (os.altsep is not None and os.altsep in filename)
-        or "\\" in filename
-    ):
-        raise ValueError(
-            f"filename must be a single path component, got {filename!r}"
-        )
-    if filename.startswith("-") or "\0" in filename:
+    filename = ArgumentValidator().validate(
+        filename,
+        "filename",
+        str,
+        non_empty=True,
+        pattern=r"(?!-)[^/\\\0]+",
+    )
+    if filename in (os.curdir, os.pardir):
         raise ValueError(f"invalid filename {filename!r}")
     return filename
 
 
 def _validate_ref(ref: str) -> str:
-    if not ref:
-        return ""
-    if any(ch.isspace() for ch in ref) or ref.startswith("-"):
-        raise ValueError(f"invalid git ref {ref!r}")
-    return ref
+    return ArgumentValidator().validate(
+        ref, "git ref", str, pattern=r"[^\s-]\S*"
+    )
 
 
 def _validate_repo_url(url: str) -> str:
-    if not url or not isinstance(url, str):
-        raise ValueError("repository url must not be empty")
-    if any(ch.isspace() for ch in url):
-        raise ValueError(f"invalid repository url {url!r}")
-    return url
+    return ArgumentValidator().validate(
+        url, "repository url", str, non_empty=True, pattern=r"\S+"
+    )
 
 
 def _repo_dir_name(url: str) -> str:
@@ -180,8 +168,9 @@ class PackageSourceCode:
         rev: str = "",
     ) -> "PackageSourceCode":
         """Fetch ``owner/repo`` from GitHub; ``dest`` defaults to ``repo``."""
-        owner = owner.strip("/")
-        repo = repo.strip("/")
+        validator = ArgumentValidator()
+        owner = validator.validate(owner, "github owner", str).strip("/")
+        repo = validator.validate(repo, "github repo", str).strip("/")
         if not owner or not repo:
             raise ValueError("github owner and repo must not be empty")
         return self.fetchFromGit(
@@ -270,8 +259,9 @@ class PackageSourceCode:
 
     def copyFiles(self, source: str, dest: str = "") -> "PackageSourceCode":
         """Copy a local file or directory tree into the build tree."""
-        if not source:
-            raise ValueError("source must not be empty")
+        ArgumentValidator().validate(
+            source, "source", str, non_empty=True
+        )
         source_abs = os.path.abspath(source)
         dest_rel = _relative_dest(dest)
 
@@ -303,8 +293,9 @@ class PackageSourceCode:
 
     def applyPatches(self, patch: str, dest: str = "") -> "PackageSourceCode":
         """Apply one patch file or a directory of patches to dest."""
-        if not patch:
-            raise ValueError("patch must not be empty")
+        ArgumentValidator().validate(
+            patch, "patch", str, non_empty=True
+        )
         patch_abs = os.path.abspath(patch)
         dest_rel = _relative_dest(dest)
 
@@ -348,10 +339,11 @@ class Package:
         *,
         depends: tuple[str, ...] = (),
     ) -> None:
-        if not name or not isinstance(name, str):
-            raise ValueError("package name must not be empty")
-        if src is not None and not isinstance(src, PackageSourceCode):
-            raise TypeError("src must be a PackageSourceCode")
+        validator = ArgumentValidator()
+        validator.validate(name, "package name", str, non_empty=True)
+        src = validator.validate(
+            src, "src", PackageSourceCode, optional=True, error=TypeError
+        )
         self.name = name
         self.src = src
         self.depends = tuple(depends)
@@ -372,8 +364,9 @@ class Package:
         return tuple(self.buildtarget)
 
     def getBuildTarget(self, name: str) -> BuildTarget:
-        if not isinstance(name, str) or not name:
-            raise ValueError("build target name must not be empty")
+        ArgumentValidator().validate(
+            name, "build target name", str, non_empty=True
+        )
         self._validate_buildtargets()
         for target in self.buildtarget:
             if target.target_name == name:
@@ -396,8 +389,8 @@ class Package:
         Conditional groups are evaluated here, so the returned tree is exactly
         the plan that ``getSteps`` flattens for execution.
         """
-        if not isinstance(names, list):
-            raise ValueError("steps must be a list of step or target names")
+        validator = ArgumentValidator()
+        names = validator.validate(names, "steps", list, item=str)
 
         self._validate_buildtargets()
         registry = self._step_registry()
@@ -408,8 +401,9 @@ class Package:
         def expand(
             name: str, stack: tuple[str, ...]
         ) -> list[BuildPlanTarget | BuildPlanStep]:
-            if not isinstance(name, str) or not name:
-                raise ValueError(f"invalid step or target name {name!r}")
+            validator.validate(
+                name, "step or target name", str, non_empty=True
+            )
             if name in stack:
                 chain = " -> ".join((*stack, name))
                 raise ValueError(f"cyclic build target reference: {chain}")

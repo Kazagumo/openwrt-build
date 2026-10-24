@@ -6,6 +6,7 @@ import logging
 import os
 from typing import Iterable, Optional
 
+from lib.arguments import ArgumentValidator
 from lib.build import (
     BuildCtx,
     BuildResult,
@@ -26,9 +27,9 @@ log = logging.getLogger("openwrt-build")
 
 
 def _validate_component(value: str, label: str) -> str:
-    if not value or "/" in value or any(ch.isspace() for ch in value):
-        raise ValueError(f"invalid {label} {value!r}")
-    return value
+    return ArgumentValidator().validate(
+        value, label, str, non_empty=True, pattern=r"[^/\s]+"
+    )
 
 
 class OpenWrt(Package):
@@ -44,23 +45,31 @@ class OpenWrt(Package):
         feeds: Iterable = (),
         packages: Iterable = (),
     ) -> None:
-        if not isinstance(src, PackageSourceCode):
-            raise TypeError("invalid PackageSourceCode")
+        validator = ArgumentValidator()
+        src = validator.validate(
+            src, "src", PackageSourceCode, error=TypeError
+        )
         if src.getDest() is None:
             raise ValueError(
                 "OpenWrt src must fetch a directory"
             )
-        _validate_component(target, "target")
-        _validate_component(subtarget, "subtarget")
-        if not profile:
-            raise ValueError("profile must not be empty")
-        if config is not None:
-            if not isinstance(config, PackageSourceCode):
-                raise TypeError("config must be a PackageSourceCode")
-            if not config.getActions():
-                raise ValueError("config source has no actions")
-        if not isinstance(extraConfig, str):
-            raise TypeError("extraConfig must be a string")
+        target = _validate_component(target, "target")
+        subtarget = _validate_component(subtarget, "subtarget")
+        profile = validator.validate(
+            profile, "profile", str, non_empty=True
+        )
+        config = validator.validate(
+            config,
+            "config",
+            PackageSourceCode,
+            optional=True,
+            error=TypeError,
+        )
+        if config is not None and not config.getActions():
+            raise ValueError("config source has no actions")
+        extraConfig = validator.validate(
+            extraConfig, "extraConfig", str, error=TypeError
+        )
 
         super().__init__("openwrt", src)
 
@@ -69,16 +78,19 @@ class OpenWrt(Package):
         self.profile = profile
         self.config = config
         self.extraConfig = extraConfig
+        feeds = validator.validate(
+            list(feeds), "feeds", list, item=Feed, error=TypeError
+        )
         self.feeds = tuple(feeds)
-        for feed in self.feeds:
-            if not isinstance(feed, Feed):
-                raise TypeError("invalid Feeds")
 
         self.packages = self._flatten(packages)
-        names = [pkg.name for pkg in self.packages]
-        if len(names) != len(set(names)):
-            duplicates = sorted({name for name in names if names.count(name) > 1})
-            raise ValueError(f"duplicate package declarations: {duplicates}")
+        validator.validate(
+            [pkg.name for pkg in self.packages],
+            "package declarations",
+            list,
+            item=str,
+            unique=True,
+        )
 
         declared_feeds = {feed.name for feed in self.feeds}
         if declared_feeds:
@@ -161,18 +173,21 @@ class OpenWrt(Package):
 
     @staticmethod
     def _flatten(packages: Iterable) -> tuple[OpenWrtPackage, ...]:
+        validator = ArgumentValidator()
         result: list[OpenWrtPackage] = []
         for item in packages:
+            validator.validate(
+                item,
+                "packages entry",
+                (FeedPackages, OpenWrtPackage, str),
+                error=TypeError,
+            )
             if isinstance(item, FeedPackages):
                 result.extend(item.expand())
             elif isinstance(item, OpenWrtPackage):
                 result.append(item)
-            elif isinstance(item, str):
-                result.append(OpenWrtPackage(item))
             else:
-                raise TypeError(
-                    "packages entries must be OpenWrtPackage, FeedPackages or str"
-                )
+                result.append(OpenWrtPackage(item))
         return tuple(result)
 
     def feed_packages(self) -> tuple[OpenWrtPackage, ...]:
