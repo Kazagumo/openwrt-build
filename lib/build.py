@@ -214,6 +214,12 @@ class BuildPlanTarget:
         for entry in self.entries:
             yield from entry.iter_steps()
 
+    def iter_targets(self) -> Iterator["BuildPlanTarget"]:
+        yield self
+        for entry in self.entries:
+            if isinstance(entry, BuildPlanTarget):
+                yield from entry.iter_targets()
+
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"BuildPlanTarget({self.target_name!r}, {len(self.entries)} entries)"
 

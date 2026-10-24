@@ -71,16 +71,24 @@ ConditionalSteps(
   hierarchy, not a flat step list:
 
 ```text
-dry-run: target 编译, 10 steps, build dir .build/src
+dry-run: target 编译 (4 targets, 10 steps)
+build dir: .build/src
 target 编译
-  target 配置
-    target 准备源码
-      would git fetch ... (build_dir=...)
-      would verify target x86/64 (build_dir=...)
-    target 更新/安装Feeds
-      would write feeds.conf (build_dir=...)
+└─ target 配置
+   ├─ target 准备源码
+   │  ├─ 获取源码
+   │  │  └─ would git fetch ...
+   │  └─ 校验目标
+   │     └─ would verify target x86/64
+   └─ target 更新/安装Feeds
+      ├─ 写入Feeds配置
+      │  └─ would write feeds.conf
       ...
 ```
+
+  Tree connectors show target/step nesting, `build_dir` is printed once, and
+  `cwd:` only appears when a step changes directory. Colors are used only on a
+  TTY (and honor `NO_COLOR`).
 
 Everything is written under `.build/`:
 

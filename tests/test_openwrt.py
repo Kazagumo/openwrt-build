@@ -91,13 +91,39 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         with redirect_stdout(output):
             code = execute(firmware, BuildCtx(self.tmp, dry_run=True))
         self.assertEqual(code, BUILD_SUCCESS)
-        lines = output.getvalue().splitlines()
+        text = output.getvalue()
+        lines = text.splitlines()
+        self.assertTrue(
+            lines[0].startswith(
+                "dry-run: target 编译 (4 targets, "
+            )
+        )
+        self.assertTrue(lines[1].startswith("build dir: "))
         self.assertIn("target 编译", lines)
-        self.assertIn("  target 配置", lines)
-        self.assertIn("    target 准备源码", lines)
-        self.assertIn("    target 更新/安装Feeds", lines)
+        self.assertIn("└─ target 配置", lines)
+        self.assertIn("   ├─ target 准备源码", lines)
+        self.assertIn("   └─ target 更新/安装Feeds", lines)
+        self.assertIn("   │  ├─ 获取源码", lines)
+        self.assertIn("   │  └─ 校验目标", lines)
+        self.assertIn("cwd:", text)
+        self.assertIn("would prepare package hello", text)
+        self.assertNotIn("(build_dir=", text)
+        self.assertNotIn("\x1b[", text)
         self.assertFalse(
             os.path.exists(os.path.join(self.tmp, "src"))
+        )
+
+    def test_dry_run_marks_empty_target(self):
+        firmware = make_openwrt([])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = execute(
+                firmware, BuildCtx(self.tmp, dry_run=True), "配置"
+            )
+        self.assertEqual(code, BUILD_SUCCESS)
+        lines = output.getvalue().splitlines()
+        self.assertIn(
+            "└─ target 更新/安装Feeds  (no enabled steps)", lines
         )
 
     def test_source_target_skips_empty_conditions(self):

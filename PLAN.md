@@ -258,6 +258,7 @@ class BuildPlanTarget:
     target_name: str
     entries: tuple[BuildPlanStep | BuildPlanTarget, ...]
     def iter_steps(self) -> Iterator[Step]
+    def iter_targets(self) -> Iterator[BuildPlanTarget]
 
 def build_step(name: str) -> Callable
 ```
@@ -538,15 +539,24 @@ def main(buildable, argv=None) -> int   # 兼容别名
 - scope：解析绝对路径 → 实跑 `makedirs` → `ctx.scoped()`。
 - children：递归；叶子 `RECOVERABLE` 重试至多 `ctx.retries` 次。
 - dry-run 用 `getBuildPlan()` 递归打印目标层级，再打印各目标下的步骤；不建目录、不跑子进程；退出码 0/1/2/3。
+- 头部汇总目标/步骤数量，`build dir` 只打印一次；步骤的 `cwd:` 仅在 scope 改变时显示，路径优先相对当前目录。
+- 使用 `├─`/`└─` 连接线；空目标标注 `(no enabled steps)`。
+- 颜色仅在 TTY 启用，遵守 `NO_COLOR` 与 `TERM=dumb`。
 
 ```text
+dry-run: target 编译 (4 targets, 10 steps)
+build dir: .build/src
 target 编译
-  target 配置
-    target 准备源码
-      would git fetch ...
-      would verify target x86/64 ...
-    target 更新/安装Feeds
-      would write feeds.conf ...
+└─ target 配置
+   ├─ target 准备源码
+   │  ├─ 获取源码
+   │  │  └─ would git fetch ...
+   │  └─ 校验目标
+   │     └─ would verify target x86/64
+   └─ target 更新/安装Feeds
+      ├─ 写入Feeds配置
+      │  └─ would write feeds.conf
+      ...
 ```
 - 本地包 Step 进入后断言 `getBuildDir()` 等于预期目录，不符 `FATAL`。
 
@@ -799,3 +809,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-24 | 接手方 | 补全 `fetchFromZip`：按扩展名解压 `.zip`/`.tar`/`.tar.gz`/`.tar.xz` 到 `dest`，新增 `lib/tools/archive.py`（路径/链接安全检查），压缩包不保留 |
 | 2026-10-24 | 接手方 | `getActions` 重构：新增 `BuildTarget`/`ConditionalSteps`/`@build_step`；`Package` 支持 `getBuildTarget`/`getSteps`；OpenWrt 声明“准备源码/更新安装Feeds/配置/编译”；executor 增加 `callBuildTarget` 与 `--target` |
 | 2026-10-24 | 接手方 | dry-run 改为基于 `getBuildPlan` 输出目标层级（`target 编译 → target 配置 → ...`），执行步骤仍由同一计划扁平化得到 |
+| 2026-10-24 | 接手方 | dry-run 渲染改为树形：`├─`/`└─`、目标/步骤名分层、相对 `cwd:`、头部目标计数；TTY 下自动着色 |

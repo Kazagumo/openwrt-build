@@ -32,29 +32,99 @@ def _resolve_scope(ctx: BuildCtx, step: Step) -> Optional[str]:
     return os.path.abspath(target)
 
 
-def _dry_run_steps(steps: Iterable[Step], ctx: BuildCtx, indent: int = 0) -> None:
-    prefix = "  " * indent
-    for step in steps:
+def _relative_path(path: str) -> str:
+    try:
+        relative = os.path.relpath(path)
+    except ValueError:
+        return path
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return path
+    return relative
+
+
+def _color_enabled() -> bool:
+    return (
+        sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.environ.get("TERM") != "dumb"
+    )
+
+
+def _paint(text: str, code: str, enabled: bool) -> str:
+    if not enabled:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _dry_run_steps(
+    steps: Iterable[Step],
+    ctx: BuildCtx,
+    prefix: str = "",
+    *,
+    color: bool = False,
+) -> None:
+    steps = list(steps)
+    for index, step in enumerate(steps):
+        last = index == len(steps) - 1
+        branch = "└─ " if last else "├─ "
+        child_prefix = prefix + ("   " if last else "│  ")
         scope = _resolve_scope(ctx, step)
-        target = scope or ctx.getBuildDir()
-        print(f"{prefix}would {step.description} (build_dir={target})")
+        note = ""
+        if (
+            step.scope is not None
+            and scope is not None
+            and scope != ctx.getBuildDir()
+        ):
+            note = "  " + _paint(
+                f"(cwd: {_relative_path(scope)})", "2", color
+            )
+        print(
+            f"{prefix}{branch}{_paint('would', '2', color)} "
+            f"{step.description}{note}"
+        )
         if step.children:
             child_ctx = ctx.scoped(scope) if scope else ctx
-            _dry_run_steps(step.children, child_ctx, indent + 1)
+            _dry_run_steps(
+                step.children, child_ctx, child_prefix, color=color
+            )
 
 
 def _dry_run_plan(
     entries: Iterable[BuildPlanTarget | BuildPlanStep],
     ctx: BuildCtx,
-    indent: int = 0,
+    prefix: str = "",
+    *,
+    top_level: bool = False,
+    color: bool = False,
 ) -> None:
-    prefix = "  " * indent
-    for entry in entries:
+    entries = list(entries)
+    for index, entry in enumerate(entries):
+        last = index == len(entries) - 1
+        if top_level:
+            line_prefix = ""
+            child_prefix = ""
+        else:
+            branch = "└─ " if last else "├─ "
+            line_prefix = prefix + branch
+            child_prefix = prefix + ("   " if last else "│  ")
+
         if isinstance(entry, BuildPlanTarget):
-            print(f"{prefix}target {entry.target_name}")
-            _dry_run_plan(entry.entries, ctx, indent + 1)
+            suffix = ""
+            if not entry.entries:
+                suffix = "  " + _paint(
+                    "(no enabled steps)", "2", color
+                )
+            print(
+                f"{line_prefix}{_paint('target', '2', color)} "
+                f"{_paint(entry.target_name, '1;36', color)}{suffix}"
+            )
+            _dry_run_plan(
+                entry.entries, ctx, child_prefix, color=color
+            )
             continue
-        _dry_run_steps(entry.steps, ctx, indent)
+
+        print(f"{line_prefix}{_paint(entry.step_name, '1', color)}")
+        _dry_run_steps(entry.steps, ctx, child_prefix, color=color)
 
 
 def _run_leaf(step: Step, ctx: BuildCtx) -> BuildResult:
@@ -136,11 +206,25 @@ def execute(buildable, ctx: BuildCtx, target_name: Optional[str] = None) -> int:
         return BUILD_FATAL
 
     if ctx.dry_run:
-        print(
-            f"dry-run: target {target.target_name}, {len(steps)} steps, "
-            f"build dir {ctx.getBuildDir()}"
+        color = _color_enabled()
+        target_count = sum(
+            1
+            for entry in plan
+            if isinstance(entry, BuildPlanTarget)
+            for _ in entry.iter_targets()
         )
-        _dry_run_plan(plan, ctx)
+        target_label = "target" if target_count == 1 else "targets"
+        step_label = "step" if len(steps) == 1 else "steps"
+        print(
+            f"{_paint('dry-run:', '1', color)} target "
+            f"{_paint(target.target_name, '1;36', color)} "
+            f"({target_count} {target_label}, {len(steps)} {step_label})"
+        )
+        print(
+            f"{_paint('build dir:', '2', color)} "
+            f"{_relative_path(ctx.getBuildDir())}"
+        )
+        _dry_run_plan(plan, ctx, top_level=True, color=color)
         return BUILD_SUCCESS
 
     result = execute_steps(steps, ctx)
