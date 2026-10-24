@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from lib.build import BUILD_FATAL, BUILD_SUCCESS
+from lib.build import BUILD_FATAL, BUILD_SUCCESS, BuildResult
 from lib.openwrt import Feed, Feeds, PackageIndex
 from lib.openwrt import feeds as feeds_module
 from lib.tools import make as make_module
@@ -24,6 +24,14 @@ class FeedTests(unittest.TestCase):
             Feed("luci", "https://example.com/luci.git", commit="a" * 40).conf_line(),
             "src-git luci https://example.com/luci.git^" + "a" * 40,
         )
+        self.assertEqual(
+            Feed(
+                "luci",
+                "https://example.com/luci.git",
+                branch="openwrt-24.10",
+            ).conf_line(),
+            "src-git luci https://example.com/luci.git;openwrt-24.10",
+        )
 
     def test_validation(self):
         with self.assertRaises(ValueError):
@@ -34,6 +42,24 @@ class FeedTests(unittest.TestCase):
             Feed("luci", "https://example.com/x", commit="xyz")
         with self.assertRaises(ValueError):
             Feed("luci", "https://example.com/x", type="src-svn")
+        with self.assertRaises(ValueError):
+            Feed(
+                "luci",
+                "https://example.com/x",
+                commit="a" * 40,
+                branch="main",
+            )
+        for branch in (
+            "bad branch",
+            "bad;branch",
+            "bad^branch",
+            "bad:branch",
+            "bad*branch",
+            "-bad",
+        ):
+            with self.subTest(branch=branch):
+                with self.assertRaises(ValueError):
+                    Feed("luci", "https://example.com/x", branch=branch)
 
     def test_local_feed(self):
         tmp = tempfile.mkdtemp()
@@ -56,6 +82,8 @@ class FeedTests(unittest.TestCase):
             Feed.local("openwrt_local", tempfile.mkdtemp())
         with self.assertRaises(ValueError):
             Feed("myfeed", tempfile.mkdtemp(), type="src-link", commit="a" * 40)
+        with self.assertRaises(ValueError):
+            Feed("myfeed", tempfile.mkdtemp(), type="src-link", branch="main")
 
 
 class PackageIndexTests(unittest.TestCase):
@@ -179,12 +207,21 @@ class FeedsConfigTests(unittest.TestCase):
             declared=(
                 Feed("luci", "https://example.com/luci.git", commit="a" * 40),
                 Feed("packages", "https://example.com/packages.git"),
+                Feed(
+                    "routing",
+                    "https://example.com/routing.git",
+                    branch="openwrt-24.10",
+                ),
             ),
         )
         feeds.write_conf()
         configured = feeds.configured_feeds()
         self.assertEqual(configured["luci"], "https://example.com/luci.git^" + "a" * 40)
         self.assertEqual(configured["packages"], "https://example.com/packages.git")
+        self.assertEqual(
+            configured["routing"],
+            "https://example.com/routing.git;openwrt-24.10",
+        )
 
 
 class FeedsCommandTests(unittest.TestCase):
@@ -214,6 +251,105 @@ class FeedsCommandTests(unittest.TestCase):
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
         self.assertEqual(captured["args"], [self.script, "update", "-a"])
         self.assertEqual(captured["cwd"], self.root)
+
+    def test_update_switches_branch_before_update(self):
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    branch="openwrt-24.10",
+                ),
+            ),
+        )
+        repo = os.path.join(self.root, "feeds", "luci")
+        os.makedirs(repo)
+        events = []
+
+        def fake_switch(path, branch):
+            events.append(("switch", path, branch))
+            return BuildResult.success()
+
+        def fake_run(args, **kwargs):
+            events.append(("update", args))
+            return self._ok(args)
+
+        with mock.patch.object(
+            feeds_module, "switch_branch", fake_switch
+        ), mock.patch.object(run_module, "run", fake_run):
+            result = feeds.update()
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        self.assertEqual(
+            events,
+            [
+                ("switch", repo, "openwrt-24.10"),
+                ("update", [self.script, "update", "-a"]),
+            ],
+        )
+
+    def test_update_stops_when_branch_switch_fails(self):
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    branch="openwrt-24.10",
+                ),
+            ),
+        )
+        os.makedirs(os.path.join(self.root, "feeds", "luci"))
+        with mock.patch.object(
+            feeds_module,
+            "switch_branch",
+            return_value=BuildResult.fatal("branch failed"),
+        ), mock.patch.object(run_module, "run") as run:
+            result = feeds.update()
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("branch failed", result.fail_msg)
+        run.assert_not_called()
+
+    def test_switch_branches_skips_missing_repo(self):
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    branch="openwrt-24.10",
+                ),
+            ),
+        )
+        with mock.patch.object(feeds_module, "switch_branch") as switch:
+            result = feeds.switch_branches()
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        switch.assert_not_called()
+
+    def test_switch_branches_reports_switch_failure(self):
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    branch="openwrt-24.10",
+                ),
+            ),
+        )
+        os.makedirs(os.path.join(self.root, "feeds", "luci"))
+        with mock.patch.object(
+            feeds_module,
+            "switch_branch",
+            return_value=BuildResult.fatal("boom"),
+        ):
+            result = feeds.switch_branches()
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("boom", result.fail_msg)
 
     def test_install_batches_one_feed(self):
         write_packageinfo(
@@ -287,6 +423,32 @@ class FeedsCommandTests(unittest.TestCase):
             feeds_module, "head_commit", return_value="1" * 40
         ):
             self.assertEqual(feeds.verify_commits().result, BUILD_FATAL)
+
+    def test_verify_branch(self):
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    branch="openwrt-24.10",
+                ),
+            ),
+        )
+        os.makedirs(os.path.join(self.root, "feeds", "luci"))
+        with mock.patch.object(
+            feeds_module,
+            "current_branch",
+            return_value="openwrt-24.10",
+        ):
+            self.assertEqual(feeds.verify_commits().result, BUILD_SUCCESS)
+        with mock.patch.object(
+            feeds_module, "current_branch", return_value="master"
+        ):
+            result = feeds.verify_commits()
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("expected 'openwrt-24.10'", result.fail_msg)
 
     def test_prepare_tmpinfo(self):
         captured = {}

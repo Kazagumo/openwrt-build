@@ -203,3 +203,76 @@ def head_commit(repo_dir: str) -> Optional[str]:
         return None
     value = proc.stdout.strip()
     return value or None
+
+
+def current_branch(repo_dir: str) -> Optional[str]:
+    """Return the checked-out branch of ``repo_dir``, or None."""
+    proc = run_git("-C", repo_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    if proc.returncode != 0:
+        return None
+    value = proc.stdout.strip()
+    if not value or value == "HEAD":
+        return None
+    return value
+
+
+def switch_branch(repo_dir: str, branch: str) -> BuildResult:
+    """Check out ``branch`` in a feed repository and track its remote.
+
+    The remote branch is fetched first, then checked out.  A missing local
+    branch is created with ``origin/<branch>`` as its upstream; an existing
+    local branch is preserved.  The explicit upstream update is required
+    because ``scripts/feeds update`` runs ``git pull --ff-only`` without
+    branch arguments.
+    """
+    if (
+        not branch
+        or branch.startswith("-")
+        or any(ch.isspace() for ch in branch)
+        or any(ch in branch for ch in ";^:*?[\\~\0")
+        or ".." in branch
+    ):
+        return BuildResult.fatal(f"invalid branch {branch!r}")
+    if not _is_git_repo(repo_dir):
+        return BuildResult.fatal(f"{repo_dir} is not a git repository")
+
+    fetched = run_git(
+        "-C",
+        repo_dir,
+        "fetch",
+        "--depth",
+        "1",
+        "origin",
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+    )
+    if fetched.returncode != 0:
+        return _classify(fetched, f"git fetch {branch!r} in {repo_dir}")
+
+    local = run_git(
+        "-C", repo_dir, "rev-parse", "--verify", f"refs/heads/{branch}"
+    )
+    if local.returncode == 0:
+        checked = run_git("-C", repo_dir, "checkout", branch)
+    else:
+        checked = run_git(
+            "-C", repo_dir, "checkout", "-b", branch, f"origin/{branch}"
+        )
+    if checked.returncode != 0:
+        return BuildResult.fatal(
+            f"cannot switch {repo_dir} to branch {branch!r}: "
+            f"{git_error_detail(checked)}"
+        )
+
+    for key, value in (
+        (f"branch.{branch}.remote", "origin"),
+        (f"branch.{branch}.merge", f"refs/heads/{branch}"),
+    ):
+        upstream = run_git(
+            "-C", repo_dir, "config", "--local", key, value
+        )
+        if upstream.returncode != 0:
+            return BuildResult.fatal(
+                f"cannot set upstream for branch {branch!r} in "
+                f"{repo_dir}: {git_error_detail(upstream)}"
+            )
+    return BuildResult.success()

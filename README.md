@@ -130,6 +130,8 @@ feeds=(
     Feed("packages", "https://git.openwrt.org/feed/packages.git"),
     Feed("luci", "https://git.openwrt.org/project/luci.git"),
     # Feed("luci", "https://git.openwrt.org/project/luci.git", commit="<40-hex>"),
+    Feed("routing", "https://git.openwrt.org/feed/routing.git",
+         branch="openwrt-24.10"),
     Feed.local("myfeed", "./myfeed"),   # import a local directory as src-link
 )
 ```
@@ -140,10 +142,15 @@ feeds=(
   feeds not referenced by any package.
 - A feed with `commit=` is written as `url^<commit>`; after update its HEAD is
   verified against the declared commit.
+- A feed with `branch=` is written as `url;branch`. Existing checkouts are
+  switched to that branch (and given a tracking upstream) before
+  `feeds update -a`; missing checkouts are cloned by the OpenWrt script. The
+  checked-out branch is verified after update. `commit` and `branch` are
+  mutually exclusive.
 - `Feed.local(name, path)` imports an existing local directory as an OpenWrt
   `src-link` feed. The path is resolved at declaration time, must be a
-  directory, and cannot carry a commit. Packages from it are declared with
-  `OpenWrtPackage(name, feed="myfeed")`.
+  directory, and cannot carry a commit or branch. Packages from it are
+  declared with `OpenWrtPackage(name, feed="myfeed")`.
 - Only declared packages are installed; `feeds install -a` is never used.
 
 ## Local override packages

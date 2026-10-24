@@ -6,9 +6,15 @@ from unittest import mock
 
 from lib.build import BUILD_FATAL, BUILD_SUCCESS, BUILD_FAIL_UNRECOVERABLE
 from lib.tools import run as run_module
-from lib.tools.git import fetch_repo, head_commit, is_tracked
+from lib.tools.git import (
+    current_branch,
+    fetch_repo,
+    head_commit,
+    is_tracked,
+    switch_branch,
+)
 
-from tests.helpers import make_repo
+from tests.helpers import git, git_ok, make_repo
 
 
 class GitFetchTests(unittest.TestCase):
@@ -90,6 +96,50 @@ class GitFetchTests(unittest.TestCase):
         result = fetch_repo(self.repo, dest, "does-not-exist")
         self.assertEqual(result.result, BUILD_FAIL_UNRECOVERABLE)
         self.assertNotEqual(result.fail_msg, "")
+
+
+class GitBranchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.source = os.path.join(self.tmp, "source")
+        make_repo(self.source)
+        git_ok(self.source, "checkout", "-q", "-b", "feature")
+        with open(
+            os.path.join(self.source, "file.txt"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("feature\n")
+        git_ok(self.source, "commit", "-qam", "feature")
+        self.feature_rev = git_ok(self.source, "rev-parse", "HEAD")
+        git_ok(self.source, "checkout", "-q", "master")
+
+        self.dest = os.path.join(self.tmp, "checkout")
+        result = fetch_repo(self.source, self.dest)
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+
+    def test_switch_branch_tracks_remote(self):
+        result = switch_branch(self.dest, "feature")
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        self.assertEqual(current_branch(self.dest), "feature")
+        self.assertEqual(head_commit(self.dest), self.feature_rev)
+        with open(
+            os.path.join(self.dest, "file.txt"), encoding="utf-8"
+        ) as handle:
+            self.assertEqual(handle.read(), "feature\n")
+        self.assertEqual(git(self.dest, "pull", "--ff-only").returncode, 0)
+
+    def test_switch_missing_branch_is_unrecoverable(self):
+        result = switch_branch(self.dest, "does-not-exist")
+        self.assertEqual(result.result, BUILD_FAIL_UNRECOVERABLE)
+
+    def test_switch_non_repo_is_fatal(self):
+        result = switch_branch(os.path.join(self.tmp, "missing"), "master")
+        self.assertEqual(result.result, BUILD_FATAL)
+
+    def test_current_branch_detached_or_missing(self):
+        git_ok(self.dest, "checkout", "-q", "--detach")
+        self.assertIsNone(current_branch(self.dest))
+        self.assertIsNone(current_branch(os.path.join(self.tmp, "missing")))
 
 
 class GitQueryTests(unittest.TestCase):

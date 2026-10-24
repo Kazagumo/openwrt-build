@@ -4,11 +4,13 @@ from lib.tools.archive import archive_kind, extract_archive
 from lib.tools.copy import copy_tree_overlay, remove_path
 from lib.tools.download import download_file, filename_from_url
 from lib.tools.git import (
+    current_branch,
     fetch_repo,
     git_error_detail,
     head_commit,
     is_tracked,
     run_git,
+    switch_branch,
 )
 from lib.tools.make import find_make, gnu_make_env, run_make
 from lib.tools.patch import apply_patch_file, is_applied, list_patch_files
@@ -27,6 +29,7 @@ __all__ = [
     "apply_patch_file",
     "archive_kind",
     "copy_tree_overlay",
+    "current_branch",
     "download_file",
     "error_detail",
     "extract_archive",
@@ -45,4 +48,5 @@ __all__ = [
     "remove_path",
     "run_git",
     "run_make",
+    "switch_branch",
 ]

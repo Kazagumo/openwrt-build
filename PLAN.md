@@ -389,12 +389,13 @@ class OpenWrtPackage(Package):
 LOCAL_FEED = "openwrt_local"          # 保留名，禁止在 Feed 中重复
 
 class Feed:
-    def __init__(self, name: str, url: str, *, commit: str = "", type: str = "src-git")
+    def __init__(self, name: str, url: str, *, commit: str = "",
+                 branch: str = "", type: str = "src-git")
     @classmethod
     def local(cls, name: str, path: str) -> "Feed"    # src-link 本地目录
     @property
     def is_local(self) -> bool
-    def conf_line(self) -> str        # src-git <name> <url>^<commit> 或 src-link <name> <path>
+    def conf_line(self) -> str        # src-git <name> <url>^<commit> / <url>;<branch>
 
 class PackageEntry:
     name: str
@@ -415,8 +416,9 @@ class Feeds:
                  declared: tuple[Feed, ...] = ())
     def write_conf(self, local_feed_dir: str | None = None) -> BuildResult
     def configured_feeds(self) -> dict[str, str]
-    def update(self) -> BuildResult                 # scripts/feeds update -a
-    def verify_commits(self) -> BuildResult
+    def switch_branches(self) -> BuildResult        # update 前切换已有 checkout
+    def update(self) -> BuildResult                 # switch_branches -> scripts/feeds update -a
+    def verify_commits(self) -> BuildResult         # 固定 commit 与声明 branch
     def available(self, feed: str) -> PackageIndex
     def install(self, feed: str, packages: Sequence[str], *,
                 override: bool = False) -> BuildResult
@@ -435,15 +437,17 @@ class Feeds:
   - 路径必须是绝对路径且不含空白（`feeds.conf` 以空白分隔字段）。
   - `LOCAL_FEED = "openwrt_local"` 为保留名；`Feed` 不得使用它。
 - `commit` 必须是 7–40 位十六进制，仅允许 `src-git`，写成 `<url>^<commit>`。
+- `branch` 仅允许 `src-git`，写成 `<url>;<branch>`；与 `commit` 互斥。branch 不得包含空白、`;`、`^`、`:`、`*`、`?`、`[`、`\`、`~`，不得以 `-` 开头或包含 `..`。
+- `switch_branches()`：对 `self.declared` 中带 branch 且已存在的 `feeds/<name>` 执行 `switch_branch`；仓库不存在时跳过，由 `scripts/feeds update -a` 按 `;branch` 初始 clone。
 - 本地 feed 用 `Feed.local(name, path)`（等价于 `Feed(name, path, type="src-link")`）：
   - `path` 在声明期解析为绝对路径，必须是存在的目录；
-  - 不允许 `commit`；路径不得含空白；
+  - 不允许 `commit` 或 `branch`；路径不得含空白；
   - 生成 `src-link <name> <abs path>`，由 `scripts/feeds update -a` 建立 symlink 并生成索引；
   - 本地 feed 的包可以用 `OpenWrtPackage(name, feed=...)` 声明，`override=True` 时安装带 `-f`。
-- 写入后执行 `scripts/feeds update -a`：
+- 写入后先 `switch_branches()`，再执行 `scripts/feeds update -a`：
   - **所有** feed 都更新，包括没有任何包引用的 feed；
   - `src-link` feed 由脚本建立 symlink 并生成索引。
-- `verify_commits()`：解析最终 `feeds.conf`，对带 `^<sha>` 的 feed 用 `git -C feeds/<name> rev-parse HEAD` 校验；不一致 `FATAL`。
+- `verify_commits()`：解析最终 `feeds.conf`，对带 `^<sha>` 的 feed 用 `git -C feeds/<name> rev-parse HEAD` 校验；对声明 branch 的 feed 用 `rev-parse --abbrev-ref HEAD` 校验当前分支；不一致 `FATAL`。
 
 #### 一次性安装同一 feed 的多个包
 
@@ -596,6 +600,8 @@ class OpenWrt(Package):
 - `fetch_repo(url, dest, ref) -> BuildResult`：origin 校验、空目录清理、`.partial` 原子落位；网络失败 `RECOVERABLE`，ref 不存在 `UNRECOVERABLE`，缺 git `FATAL`。
 - `is_tracked(repo_root, relative_path) -> bool`。
 - `head_commit(repo_dir) -> str | None`。
+- `current_branch(repo_dir) -> str | None`：`rev-parse --abbrev-ref HEAD`，detached 返回 `None`。
+- `switch_branch(repo_dir, branch) -> BuildResult`：fetch 指定远端分支到 `refs/remotes/origin/<branch>`，切换/创建本地分支，并通过 `branch.<name>.remote`/`merge` 设置 upstream；checkout 冲突 `FATAL`，不做 reset。
 
 **`lib/tools/make.py`**
 
@@ -908,3 +914,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-24 | 接手方 | 提取 `config.py`/`feeds.py` 重复的 make 调用与进程执行逻辑到 `lib/tools/make.py`（`find_make`、`run_make`、`run_command`、`command_error_detail`、`gnu_make_env`），行为与超时不变 |
 | 2026-10-24 | 接手方 | 按反馈：所有外部命令执行、超时/缺失程序处理、错误文案与 PATH 查找统一到 `lib/tools/run.py`（`run`、`failure_reason`、`error_detail`、`find_program`、`missing_result`）；git/download/make 不再直接调用 `subprocess` |
 | 2026-10-24 | 接手方 | 新增 `lib/arguments.py` 的单方法 `ArgumentValidator`（类型原型作为参数，配合 `optional`/`non_empty`/`choices`/`pattern`/`item`/`unique`/`directory`），替换 `build`、`package`、`openwrt` 模块中重复的参数检查 |
+| 2026-10-24 | 接手方 | feeds 支持 `branch=`：写出 `url;branch`；update 前切换已有 checkout 并设置 upstream，update 后校验分支；新增 `git.switch_branch`/`current_branch` |

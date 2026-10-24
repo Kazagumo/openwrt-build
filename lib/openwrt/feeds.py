@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass
 from typing import Iterable, Optional
 
 from lib.arguments import ArgumentValidator
-from lib.build import BuildResult
+from lib.build import BUILD_SUCCESS, BuildResult
 from lib.tools import make as make_tools
 from lib.tools import run as run_tools
-from lib.tools.git import head_commit
+from lib.tools.git import current_branch, head_commit, switch_branch
+
+log = logging.getLogger("openwrt-build")
 
 LOCAL_FEED = "openwrt_local"
 
@@ -42,8 +45,9 @@ class Feed:
     """A feed declared by a recipe and written into feeds.conf.
 
     ``type="src-git"`` (default) declares a remote git feed; a commit may be
-    supplied to pin it.  ``type="src-link"`` imports an existing local
-    directory as a feed (no commit), which is useful for out-of-tree feeds.
+    supplied to pin it, or a branch may be selected.  ``type="src-link"``
+    imports an existing local directory as a feed (no commit/branch), which is
+    useful for out-of-tree feeds.
     """
 
     def __init__(
@@ -52,6 +56,7 @@ class Feed:
         url: str,
         *,
         commit: str = "",
+        branch: str = "",
         type: str = "src-git",
     ) -> None:
         validator = ArgumentValidator()
@@ -62,23 +67,35 @@ class Feed:
         validator.validate(
             url, "feed source", str, non_empty=True, pattern=r"\S+"
         )
+        if commit and branch:
+            raise ValueError("commit and branch are mutually exclusive")
 
         if type == "src-link":
             if commit:
                 raise ValueError("commit is not supported for src-link feeds")
+            if branch:
+                raise ValueError("branch is not supported for src-link feeds")
             path = validator.validate(
                 url, "feed path", str, directory=True
             )
             self.url = path
             self.commit = ""
+            self.branch = ""
             self.type = type
             return
 
         validator.validate(
             commit, "commit", str, pattern=r"[0-9a-fA-F]{7,40}"
         )
+        validator.validate(
+            branch,
+            "branch",
+            str,
+            pattern=r"(?!-)(?!.*\.\.)[^\s;^:*?\[\\~\0]+",
+        )
         self.url = url
         self.commit = commit
+        self.branch = branch
         self.type = type
 
     @classmethod
@@ -92,14 +109,16 @@ class Feed:
 
     def conf_line(self) -> str:
         source = self.url
-        if self.commit:
+        if self.branch:
+            source = f"{source};{self.branch}"
+        elif self.commit:
             source = f"{source}^{self.commit}"
         return f"{self.type} {self.name} {source}"
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return (
             f"Feed({self.name!r}, {self.url!r}, type={self.type!r}, "
-            f"commit={self.commit!r})"
+            f"commit={self.commit!r}, branch={self.branch!r})"
         )
 
 
@@ -283,11 +302,38 @@ class Feeds:
     def _script(self) -> str:
         return os.path.join(self.openwrt_root, "scripts", "feeds")
 
+    def switch_branches(self) -> BuildResult:
+        """Switch existing feed checkouts to their declared branches.
+
+        Missing repositories are left alone: ``scripts/feeds update`` clones
+        them with the ``;branch`` syntax from feeds.conf.
+        """
+        for feed in self.declared:
+            if not feed.branch:
+                continue
+            repo = os.path.join(self.openwrt_root, "feeds", feed.name)
+            if not os.path.exists(repo):
+                log.info(
+                    "feed %s is not checked out yet; update will clone "
+                    "branch %s",
+                    feed.name,
+                    feed.branch,
+                )
+                continue
+            result = switch_branch(repo, feed.branch)
+            if result.result != BUILD_SUCCESS:
+                return result
+            log.info("feed %s switched to branch %s", feed.name, feed.branch)
+        return BuildResult.success()
+
     def update(self) -> BuildResult:
         """Update every feed listed in feeds.conf (including unused ones)."""
         script = self._script()
         if not os.path.isfile(script):
             return BuildResult.fatal(f"{script} does not exist")
+        switched = self.switch_branches()
+        if switched.result != BUILD_SUCCESS:
+            return switched
         proc = run_tools.run(
             [script, "update", "-a"],
             cwd=self.openwrt_root,
@@ -302,7 +348,7 @@ class Feeds:
         return BuildResult.success()
 
     def verify_commits(self) -> BuildResult:
-        """Check that every pinned feed is checked out at its commit."""
+        """Check pinned commits and declared branches of checked-out feeds."""
         for feed, source in self.configured_feeds().items():
             match = _COMMIT_RE.match(source)
             if not match:
@@ -319,6 +365,25 @@ class Feeds:
             if not actual.lower().startswith(expected.lower()):
                 return BuildResult.fatal(
                     f"feed {feed!r} is at {actual}, expected {expected}"
+                )
+
+        for feed in self.declared:
+            if not feed.branch:
+                continue
+            repo = os.path.join(self.openwrt_root, "feeds", feed.name)
+            if not os.path.isdir(repo):
+                return BuildResult.fatal(
+                    f"feed {feed.name!r} is not checked out at {repo}"
+                )
+            actual = current_branch(repo)
+            if actual is None:
+                return BuildResult.fatal(
+                    f"cannot read branch of feed {feed.name!r}"
+                )
+            if actual != feed.branch:
+                return BuildResult.fatal(
+                    f"feed {feed.name!r} is on branch {actual!r}, "
+                    f"expected {feed.branch!r}"
                 )
         return BuildResult.success()
 
