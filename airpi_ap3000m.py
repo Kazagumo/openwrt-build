@@ -14,8 +14,10 @@ from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
 from lib.package import PackageSourceCode
 
 kernel_config = """
+# language
 CONFIG_LUCI_LANG_ja=y
 CONFIG_LUCI_LANG_zh_Hans=y
+# ebpf related config for honk/dae
 CONFIG_DEVEL=y
 CONFIG_KERNEL_DEBUG_INFO=y
 CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
