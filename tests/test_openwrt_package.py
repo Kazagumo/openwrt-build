@@ -19,6 +19,36 @@ def make_index(entries: list[tuple[str, str, str | None]]) -> PackageIndex:
     return index
 
 
+def make_virtual_index() -> PackageIndex:
+    index = PackageIndex()
+    index._append(
+        PackageEntry(
+            name="wget-ssl",
+            source_makefile="feeds/packages/net/wget/Makefile",
+            feed="packages",
+            provides=("wget",),
+            build_variant="ssl",
+        )
+    )
+    index._append(
+        PackageEntry(
+            name="wget-nossl",
+            source_makefile="feeds/packages/net/wget/Makefile",
+            feed="packages",
+            provides=("wget",),
+            build_variant="nossl",
+        )
+    )
+    index._append(
+        PackageEntry(
+            name="btop",
+            source_makefile="feeds/packages/admin/btop/Makefile",
+            feed="packages",
+        )
+    )
+    return index
+
+
 class OpenWrtPackageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -45,6 +75,34 @@ class OpenWrtPackageTests(unittest.TestCase):
             )
         )
         self.assertEqual(result.status, "feed")
+
+    def test_virtual_feed_resolution_and_config_name(self):
+        package = OpenWrtPackage("wget", feed="packages")
+        index = make_virtual_index()
+        result = package.resolve(index)
+        self.assertEqual(result.status, "feed")
+        self.assertEqual(package.config_name(index), "wget-ssl")
+
+    def test_virtual_ambiguous_config_name_is_rejected(self):
+        index = PackageIndex()
+        index._append(
+            PackageEntry(
+                name="a",
+                source_makefile="feeds/packages/a/Makefile",
+                feed="packages",
+                provides=("virtual",),
+            )
+        )
+        index._append(
+            PackageEntry(
+                name="b",
+                source_makefile="feeds/packages/b/Makefile",
+                feed="packages",
+                provides=("virtual",),
+            )
+        )
+        with self.assertRaises(ValueError):
+            OpenWrtPackage("virtual", feed="packages").config_name(index)
 
     def test_feed_mismatch_is_collision(self):
         package = OpenWrtPackage("luci", feed="luci")

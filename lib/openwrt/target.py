@@ -20,7 +20,13 @@ from lib.tools.copy import remove_path
 from lib.tools.git import is_tracked
 
 from . import config as config_tools
-from .feeds import LOCAL_FEED, Feed, Feeds, PackageIndex
+from .feeds import (
+    LOCAL_FEED,
+    Feed,
+    Feeds,
+    PackageIndex,
+    PackageLookupError,
+)
 from .package import FeedPackages, OpenWrtPackage
 
 log = logging.getLogger("openwrt-build")
@@ -217,6 +223,34 @@ class OpenWrt(Package):
             groups.setdefault((pkg.feed, pkg.override), []).append(pkg.name)
         return groups
 
+    def _resolved_config_packages(
+        self, ctx: BuildCtx
+    ) -> tuple[list[tuple[str, str]], Optional[BuildResult]]:
+        """Resolve declared names to concrete ``CONFIG_PACKAGE_*`` symbols."""
+        if not self.packages:
+            return [], None
+        try:
+            index = self._feeds(ctx).packageinfo()
+        except FileNotFoundError as exc:
+            return [], BuildResult.fatal(str(exc))
+
+        packages: list[tuple[str, str]] = []
+        for pkg in self.packages:
+            try:
+                name = pkg.config_name(index)
+            except PackageLookupError as exc:
+                return [], BuildResult.fatal(
+                    f"package {pkg.name!r}: {exc}"
+                )
+            if name != pkg.name:
+                log.warning(
+                    "package %r is virtual; selecting %r for CONFIG_PACKAGE",
+                    pkg.name,
+                    name,
+                )
+            packages.append((name, pkg.config))
+        return packages, None
+
     # -- conditions ----------------------------------------------------
     def has_config(self) -> bool:
         return self.config is not None
@@ -319,11 +353,10 @@ class OpenWrt(Package):
 
     @build_step("生成配置")
     def _generate_config_steps(self) -> list[Step]:
-        packages = [
-            (pkg.name, pkg.config) for pkg in self.packages
-        ]
-
         def generate(ctx: BuildCtx) -> BuildResult:
+            packages, error = self._resolved_config_packages(ctx)
+            if error is not None:
+                return error
             return config_tools.write_generated_config(
                 self._root(ctx, self.src),
                 target=self.target,
@@ -360,11 +393,10 @@ class OpenWrt(Package):
 
     @build_step("校验配置")
     def _validate_config_steps(self) -> list[Step]:
-        packages = [
-            (pkg.name, pkg.config) for pkg in self.packages
-        ]
-
         def validate(ctx: BuildCtx) -> BuildResult:
+            packages, error = self._resolved_config_packages(ctx)
+            if error is not None:
+                return error
             return config_tools.validate_config(
                 self._root(ctx, self.src),
                 target=self.target,
@@ -428,6 +460,15 @@ class OpenWrt(Package):
 
         def install(ctx: BuildCtx) -> BuildResult:
             feeds = self._feeds(ctx)
+            problems: list[str] = []
+            for (feed, override), names in groups.items():
+                problems.extend(feeds.check_install(feed, names))
+            if problems:
+                details = "\n".join(f"  {problem}" for problem in problems)
+                return BuildResult.fatal(
+                    "cannot install declared feed packages:\n" + details
+                )
+
             for (feed, override), names in groups.items():
                 log.info(
                     "installing %s from feed %s (override=%s)",
@@ -540,19 +581,18 @@ def validate_packages(
         return BuildResult.fatal(f"duplicate package names: {details}")
 
     for pkg in buildable.packages:
-        entries = index.find(pkg.name)
-        if not entries:
-            return BuildResult.fatal(
-                f"package {pkg.name!r} is not present in tmp/.packageinfo"
-            )
-        if len(entries) > 1:
-            return BuildResult.fatal(
-                f"package {pkg.name!r} is ambiguous: "
-                + ", ".join(entry.source_makefile for entry in entries)
-            )
-        entry = entries[0]
-
         if pkg.is_local():
+            entries = index.find(pkg.name)
+            if not entries:
+                return BuildResult.fatal(
+                    f"package {pkg.name!r} is not present in tmp/.packageinfo"
+                )
+            if len(entries) > 1:
+                return BuildResult.fatal(
+                    f"package {pkg.name!r} is ambiguous: "
+                    + ", ".join(entry.source_makefile for entry in entries)
+                )
+            entry = entries[0]
             expected = pkg.expected_source()
             if entry.source_makefile != expected:
                 hint = ""
@@ -565,16 +605,39 @@ def validate_packages(
                     f"package {pkg.name!r} resolved to {entry.source_makefile}, "
                     f"expected {expected}{hint}"
                 )
-        elif pkg.kind == "feed":
-            if entry.feed != pkg.feed:
-                return BuildResult.fatal(
-                    f"package {pkg.name!r} resolved to {entry.source_makefile}, "
-                    f"not to feed {pkg.feed!r}"
+        else:
+            try:
+                entry = index.select(
+                    pkg.name,
+                    feed=pkg.feed if pkg.kind == "feed" else None,
                 )
-        else:  # auto
-            if entry.feed is not None:
+            except PackageLookupError as exc:
+                if pkg.kind == "feed":
+                    entries = index.find(pkg.name)
+                    if entries:
+                        return BuildResult.fatal(
+                            f"package {pkg.name!r} resolved to "
+                            f"{entries[0].source_makefile}, not to feed "
+                            f"{pkg.feed!r}"
+                        )
+                return BuildResult.fatal(
+                    f"package {pkg.name!r}: {exc}"
+                )
+            if pkg.kind == "feed":
+                if entry.feed != pkg.feed:
+                    return BuildResult.fatal(
+                        f"package {pkg.name!r} resolved to "
+                        f"{entry.source_makefile}, not to feed {pkg.feed!r}"
+                    )
+            elif entry.feed is not None:
                 log.info(
                     "package %s is provided by feed %s", pkg.name, entry.feed
+                )
+            if entry.name != pkg.name:
+                log.info(
+                    "package %s is virtual; resolved to %s",
+                    pkg.name,
+                    entry.name,
                 )
 
         log.info("package %s -> %s", pkg.name, entry.source_makefile)

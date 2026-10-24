@@ -129,11 +129,36 @@ def _feed_from_source(source: str) -> Optional[str]:
     return None
 
 
+class PackageLookupError(ValueError):
+    """A declared package is missing, ambiguous or in the wrong feed."""
+
+
+def _parse_provides(text: str) -> tuple[str, ...]:
+    """Return real package names from a ``Provides:`` field.
+
+    OpenWrt uses ``@name`` entries for ABI version markers; those are not
+    installable package names and are ignored.
+    """
+    names: list[str] = []
+    for token in text.split():
+        token = token.strip()
+        if not token or token.startswith("@"):
+            continue
+        if any(character in token for character in "()=<>"):
+            continue
+        if token not in names:
+            names.append(token)
+    return tuple(names)
+
+
 @dataclass(frozen=True)
 class PackageEntry:
     name: str
     source_makefile: str
     feed: Optional[str]
+    provides: tuple[str, ...] = ()
+    build_variant: str = ""
+    default_variant: str = ""
 
     @property
     def is_core(self) -> bool:
@@ -145,35 +170,148 @@ class PackageIndex:
 
     def __init__(self) -> None:
         self.entries: dict[str, list[PackageEntry]] = {}
+        self.provides: dict[str, list[PackageEntry]] = {}
 
     @classmethod
     def load(cls, path: str) -> "PackageIndex":
         index = cls()
         source: Optional[str] = None
+        fields: Optional[dict[str, object]] = None
+
+        def flush() -> None:
+            nonlocal fields
+            if fields is None:
+                return
+            name = fields.get("name")
+            source_makefile = fields.get("source")
+            if name and source_makefile:
+                index._append(
+                    PackageEntry(
+                        name=str(name),
+                        source_makefile=str(source_makefile),
+                        feed=_feed_from_source(str(source_makefile)),
+                        provides=tuple(fields.get("provides") or ()),
+                        build_variant=str(fields.get("build_variant") or ""),
+                        default_variant=str(
+                            fields.get("default_variant") or ""
+                        ),
+                    )
+                )
+            fields = None
+
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             for raw in handle:
                 line = raw.rstrip("\n")
                 if line.startswith("Source-Makefile:"):
+                    flush()
                     source = line.split(":", 1)[1].strip()
                     continue
-                if line.startswith("Package:") and source:
+                if line.startswith("Package:"):
+                    flush()
                     name = line.split(":", 1)[1].strip()
-                    if not name:
+                    if not name or not source:
                         continue
-                    index._append(
-                        PackageEntry(
-                            name=name,
-                            source_makefile=source,
-                            feed=_feed_from_source(source),
-                        )
+                    fields = {
+                        "name": name,
+                        "source": source,
+                        "provides": (),
+                        "build_variant": "",
+                        "default_variant": "",
+                    }
+                    continue
+                if fields is None:
+                    continue
+                if line.startswith("Provides:"):
+                    fields["provides"] = _parse_provides(
+                        line.split(":", 1)[1]
                     )
+                elif line.startswith("Build-Variant:"):
+                    fields["build_variant"] = line.split(":", 1)[1].strip()
+                elif line.startswith("Default-Variant:"):
+                    fields["default_variant"] = line.split(":", 1)[1].strip()
+                elif line.startswith("@@"):
+                    flush()
+        flush()
         return index
 
     def _append(self, entry: PackageEntry) -> None:
         self.entries.setdefault(entry.name, []).append(entry)
+        for virtual in entry.provides:
+            self.provides.setdefault(virtual, []).append(entry)
 
     def find(self, name: str) -> tuple[PackageEntry, ...]:
         return tuple(self.entries.get(name, ()))
+
+    def providers(self, name: str) -> tuple[PackageEntry, ...]:
+        """Return canonical packages that provide the virtual ``name``."""
+        return tuple(self.provides.get(name, ()))
+
+    def select(
+        self, name: str, *, feed: Optional[str] = None
+    ) -> PackageEntry:
+        """Resolve a declared package to one concrete package entry.
+
+        ``feed=None`` is used for bare names (core or any installed feed).
+        A virtual package with several providers is accepted only when all
+        providers share one source Makefile; OpenWrt then installs that one
+        source and every variant becomes available.  In that case a declared
+        default variant wins, otherwise the first provider in index order is
+        returned.
+        """
+        canonical = tuple(
+            entry
+            for entry in self.entries.get(name, ())
+            if feed is None or entry.feed == feed
+        )
+        if len(canonical) > 1:
+            raise PackageLookupError(
+                f"package {name!r} is duplicated in feed {feed!r}: "
+                + ", ".join(entry.source_makefile for entry in canonical)
+            )
+        if canonical:
+            return canonical[0]
+
+        providers = tuple(
+            entry
+            for entry in self.provides.get(name, ())
+            if feed is None or entry.feed == feed
+        )
+        if not providers:
+            known = tuple(self.entries.get(name, ())) + tuple(
+                self.provides.get(name, ())
+            )
+            if feed is not None and known:
+                locations = sorted(
+                    entry.feed or "core" for entry in known
+                )
+                raise PackageLookupError(
+                    f"package {name!r} is not in feed {feed!r} "
+                    f"(found in: {', '.join(locations)})"
+                )
+            raise PackageLookupError(
+                f"package {name!r} is not present in the package index"
+            )
+
+        if len(providers) == 1:
+            return providers[0]
+
+        sources = {entry.source_makefile for entry in providers}
+        if len(sources) > 1:
+            raise PackageLookupError(
+                f"package {name!r} is provided by multiple sources: "
+                + ", ".join(entry.name for entry in providers)
+                + "; declare a concrete package name"
+            )
+
+        defaults = [
+            entry
+            for entry in providers
+            if entry.default_variant
+            and entry.build_variant == entry.default_variant
+        ]
+        if len(defaults) == 1:
+            return defaults[0]
+        return providers[0]
 
     def duplicates(self) -> dict[str, tuple[PackageEntry, ...]]:
         return {
@@ -395,6 +533,37 @@ class Feeds:
             raise FileNotFoundError(f"feed index {path} does not exist")
         return PackageIndex.load(path)
 
+    def check_install(
+        self, feed: str, packages: Iterable[str]
+    ) -> list[str]:
+        """Return every reason the requested feed packages cannot install.
+
+        The check is deliberately non-destructive and collects all problems
+        instead of stopping at the first one, so a recipe with several stale
+        names gets one complete diagnostic.
+        """
+        _validate_feed_name(feed)
+        try:
+            index = self.available(feed)
+        except FileNotFoundError as exc:
+            return [str(exc)]
+
+        problems: list[str] = []
+        for name in packages:
+            try:
+                entry = index.select(name, feed=feed)
+            except PackageLookupError as exc:
+                problems.append(f"feed {feed!r}: {exc}")
+                continue
+            if entry.name != name:
+                log.info(
+                    "package %s from feed %s is virtual; provider is %s",
+                    name,
+                    feed,
+                    entry.name,
+                )
+        return problems
+
     def install(
         self,
         feed: str,
@@ -410,26 +579,13 @@ class Feeds:
         if any(not name or "/" in name or name.startswith("-") for name in names):
             return BuildResult.fatal(f"invalid package name in {names!r}")
 
-        try:
-            index = self.available(feed)
-        except FileNotFoundError as exc:
-            return BuildResult.fatal(str(exc))
-
-        for name in names:
-            entries = index.find(name)
-            if not entries:
-                return BuildResult.fatal(
-                    f"package {name!r} is not available in feed {feed!r}"
-                )
-            if len(entries) > 1:
-                return BuildResult.fatal(
-                    f"package {name!r} is duplicated in feed {feed!r}: "
-                    + ", ".join(entry.source_makefile for entry in entries)
-                )
-
         script = self._script()
         if not os.path.isfile(script):
             return BuildResult.fatal(f"{script} does not exist")
+
+        problems = self.check_install(feed, names)
+        if problems:
+            return BuildResult.fatal("; ".join(problems))
 
         command = [script, "install"]
         if override:

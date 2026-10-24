@@ -9,7 +9,12 @@ from typing import Optional
 from lib.arguments import ArgumentValidator
 from lib.package import Package, PackageSourceCode
 
-from .feeds import LOCAL_FEED, PackageIndex, _validate_feed_name
+from .feeds import (
+    LOCAL_FEED,
+    PackageIndex,
+    PackageLookupError,
+    _validate_feed_name,
+)
 
 _PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
 
@@ -162,6 +167,16 @@ class OpenWrtPackage(Package):
             return f"package/{self.name}/Makefile"
         return None
 
+    def config_name(self, index: PackageIndex) -> str:
+        """Return the concrete ``CONFIG_PACKAGE_<name>`` symbol to select."""
+        if self.is_local():
+            return self.name
+        entry = index.select(
+            self.name,
+            feed=self.feed if self.kind == "feed" else None,
+        )
+        return entry.name
+
     def resolve(self, index: PackageIndex) -> PackageResolution:
         if self.is_local():
             status = "local-feed" if self.override else "local"
@@ -169,15 +184,35 @@ class OpenWrtPackage(Package):
             return PackageResolution(status, location=expected)
 
         entries = index.find(self.name)
-        if not entries:
-            return PackageResolution("missing")
         if len(entries) > 1:
             return PackageResolution(
                 "collision",
                 detail=", ".join(entry.source_makefile for entry in entries),
             )
 
-        entry = entries[0]
+        if entries:
+            entry = entries[0]
+        else:
+            providers = tuple(
+                candidate
+                for candidate in index.providers(self.name)
+                if self.kind != "feed" or candidate.feed == self.feed
+            )
+            if not providers:
+                return PackageResolution("missing")
+            if len({item.source_makefile for item in providers}) > 1:
+                return PackageResolution(
+                    "collision",
+                    detail=", ".join(item.name for item in providers),
+                )
+            try:
+                entry = index.select(
+                    self.name,
+                    feed=self.feed if self.kind == "feed" else None,
+                )
+            except PackageLookupError:
+                return PackageResolution("missing")
+
         if entry.feed is None:
             if self.kind == "feed":
                 return PackageResolution("collision", location=entry.source_makefile)

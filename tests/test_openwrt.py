@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 from lib.build import (
     BUILD_FATAL,
@@ -16,6 +17,8 @@ from lib.openwrt import (
     Feed,
     OpenWrt,
     OpenWrtPackage,
+    PackageEntry,
+    PackageIndex,
     validate_packages,
 )
 from lib.package import PackageSourceCode
@@ -427,6 +430,54 @@ class OpenWrtDeclarationTests(unittest.TestCase):
             )
         )
 
+    def _action(self, firmware, description: str):
+        for step in firmware.getActions():
+            if step.description == description:
+                return step
+        raise AssertionError(f"step {description!r} is missing")
+
+    def test_install_preflight_reports_all_problems_before_install(self):
+        firmware = make_openwrt(
+            [OpenWrtPackage.from_feed("luci", ["luci", "missing"])],
+            feeds=[Feed("luci", "https://example.com/luci.git")],
+        )
+        step = self._action(firmware, "feeds install declared packages")
+        fake = mock.Mock()
+        fake.check_install.return_value = [
+            "feed 'luci': package 'missing' is not present"
+        ]
+        with mock.patch.object(firmware, "_feeds", return_value=fake):
+            result = step(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("missing", result.fail_msg)
+        fake.install.assert_not_called()
+
+    def test_config_generation_uses_concrete_provider_name(self):
+        firmware = make_openwrt(
+            [OpenWrtPackage("wget", feed="packages")],
+            feeds=[Feed("packages", "https://example.com/packages.git")],
+        )
+        index = PackageIndex()
+        index._append(
+            PackageEntry(
+                name="wget-ssl",
+                source_makefile="feeds/packages/net/wget/Makefile",
+                feed="packages",
+                provides=("wget",),
+            )
+        )
+        fake = mock.Mock()
+        fake.packageinfo.return_value = index
+        step = self._action(firmware, "generate .config")
+        with mock.patch.object(firmware, "_feeds", return_value=fake):
+            result = step(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        path = os.path.join(self.tmp, "src", "openwrt", ".config")
+        with open(path, encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertIn("CONFIG_PACKAGE_wget-ssl=y", content)
+        self.assertNotIn("CONFIG_PACKAGE_wget=y", content)
+
 
 class TargetLayoutTests(unittest.TestCase):
     def setUp(self):
@@ -573,6 +624,24 @@ class ValidatePackagesTests(unittest.TestCase):
         result = validate_packages(self._firmware(), self.root, self.tmp)
         self.assertEqual(result.result, 3)
         self.assertIn("duplicate package names", result.fail_msg)
+
+    def test_virtual_feed_package_is_valid(self):
+        firmware = make_openwrt(
+            [OpenWrtPackage("wget", feed="packages")],
+            feeds=[Feed("packages", "https://example.com/packages.git")],
+        )
+        path = os.path.join(self.root, "tmp", ".packageinfo")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "Source-Makefile: package/feeds/packages/wget/Makefile\n"
+                "\n"
+                "Package: wget-ssl\n"
+                "Provides: @wget-ssl-any wget @wget-any\n"
+                "\n"
+                "@@\n"
+            )
+        result = validate_packages(firmware, self.root, self.tmp)
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
 
     def test_missing_package(self):
         self._write(

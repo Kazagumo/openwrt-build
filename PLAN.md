@@ -368,6 +368,7 @@ class OpenWrtPackage(Package):
     def is_local(self) -> bool
     def is_local_override(self) -> bool
     def expected_source(self) -> str | None
+    def config_name(self, index: "PackageIndex") -> str
     def resolve(self, index: "PackageIndex") -> PackageResolution
 ```
 
@@ -379,8 +380,9 @@ class OpenWrtPackage(Package):
 - `override=True` 只允许用于 `source` / `manual` / `feed`；`auto + override` → `ValueError`。
 - 普通本地包（`override=False`）：落位 `<openwrt>/package/<name>`，期望来源 `package/<name>/Makefile`。
 - override 本地包（`override=True`）：源目录 `<workspace>/local-feeds/<name>`，经 `src-link` 本地 feed 安装，期望来源 `package/feeds/openwrt_local/<name>/Makefile`。
-- feed 包（`override` 可 true/false）：期望来源位于 `package/feeds/<feed>/`。
+- feed 包（`override` 可 true/false）：期望来源位于 `package/feeds/<feed>/`；名字可以是 `Provides:` 虚拟包，`config_name(index)` 解析到声明 feed 内的具体 provider。
 - 裸名（auto）：必须在最终 `.packageinfo` 中存在；可为核心包或已安装 feed 包；缺失 → `FATAL`（提示显式 `feed=`）。
+- `config_name(index)`：本地包返回自身名字；feed/auto 通过 `PackageIndex.select()` 返回具体 `CONFIG_PACKAGE_*` 符号，虚拟名解析到 provider。
 - `resolve(index)` 只做分类；严格的来源前缀校验在 `OpenWrt.validate_packages` 中完成。
 
 ### 5.4 feeds 管理：`lib/openwrt/feeds.py`
@@ -401,14 +403,20 @@ class PackageEntry:
     name: str
     source_makefile: str
     feed: str | None
+    provides: tuple[str, ...] = ()
+    build_variant: str = ""
+    default_variant: str = ""
     @property
     def is_core(self) -> bool: ...
 
 class PackageIndex:
     entries: dict[str, tuple[PackageEntry, ...]]
+    provides: dict[str, tuple[PackageEntry, ...]]
     @classmethod
     def load(cls, path: str) -> "PackageIndex"
     def find(self, name: str) -> tuple[PackageEntry, ...]
+    def providers(self, name: str) -> tuple[PackageEntry, ...]
+    def select(self, name: str, *, feed: str | None = None) -> PackageEntry
     def duplicates(self) -> dict[str, tuple[PackageEntry, ...]]
 
 class Feeds:
@@ -420,6 +428,7 @@ class Feeds:
     def update(self) -> BuildResult                 # switch_branches -> scripts/feeds update -a
     def verify_commits(self) -> BuildResult         # 固定 commit 与声明 branch
     def available(self, feed: str) -> PackageIndex
+    def check_install(self, feed: str, packages: Sequence[str]) -> list[str]
     def install(self, feed: str, packages: Sequence[str], *,
                 override: bool = False) -> BuildResult
     def prepare_tmpinfo(self) -> BuildResult
@@ -459,14 +468,17 @@ feeds.install("openwrt_local", ["dropbear"], override=True)
 
 - 每个调用只执行一条命令：`./scripts/feeds install [-f] -p <feed> <pkg>...`。
 - recipe 侧用 `OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"])` 声明；`OpenWrt` 展开后按 feed 合并成上述一次调用。
-- 调用前用 `available(feed)` 解析 `feeds/<feed>.index`，逐个确认包存在；同名多条 → `FATAL`。
-- 不使用 `scripts/feeds install -a`；只有 `override=True` 的批次加 `-f`。
-- 多个 feed 由 `OpenWrt` 循环调用；同一 feed 的普通批次与 override 批次各一次。
+- `check_install(feed, names)` 用 `available(feed).select(name, feed=feed)` 逐个确认：普通包、`Provides:` 虚拟包均可安装；同名多条、跨 feed、缺失或歧义全部收集后一次返回。
+- `install()` 先调用 `check_install`；有错误则 `FATAL`，不执行子进程。`OpenWrt` 在所有 feed 组安装前统一预检，避免出现部分组已安装的状态。
+- 虚拟名原样传给 `scripts/feeds install`（由 OpenWrt 解析到 provider source）；只有 `override=True` 的批次加 `-f`。
+- 不使用 `scripts/feeds install -a`；多个 feed 由 `OpenWrt` 循环调用，同一 feed 的普通批次与 override 批次各一次。
 
 #### 索引
 
 - `packageinfo()` 解析 `tmp/.packageinfo`；`available()` 解析 `feeds/<feed>.index`。
-- `PackageIndex.load()` 用 `Source-Makefile:` / `Package:` 状态机；`feed` 由 `package/feeds/<feed>/...` 或 `feeds/<feed>/...` 推导。
+- `PackageIndex.load()` 按 `Source-Makefile:` / `Package:` 分块，收集 `Provides:`、`Build-Variant:`、`Default-Variant:`；`feed` 由 `package/feeds/<feed>/...` 或 `feeds/<feed>/...` 推导。
+- `Provides:` 中的 `@...` ABI 名被忽略，只索引可安装的真实包名；`providers(name)` 返回 provider，`select(name, feed=...)` 选择具体包。
+- `select()` 规则：普通包优先；虚拟包单 provider 直接返回；同一 source 多 provider 优先默认变体，否则取索引首个并 warning；不同 source 多 provider → `PackageLookupError`。
 - `duplicates()` 返回所有重名；调用方视为 `FATAL`。
 
 ### 5.5 OpenWrt 目标：`lib/openwrt/target.py`
@@ -555,8 +567,9 @@ class OpenWrt(Package):
   3. `生成配置`：
      - 保留 `.config` seed 内容；
      - 追加 `CONFIG_TARGET_<target>=y`、`CONFIG_TARGET_<target>_<subtarget>=y`、`CONFIG_TARGET_<target>_<subtarget>_DEVICE_<profile_slug>=y`；
-     - 追加每个声明包的 `CONFIG_PACKAGE_<name>=y`；
-     - 追加每个包的 `OpenWrtPackage.config` 原文。
+     - 追加每个声明包解析后的 `CONFIG_PACKAGE_<concrete_name>=y`（虚拟包使用 provider）；
+     - 追加每个包的 `OpenWrtPackage.config` 原文；
+     - 解析发生在步骤运行时，读取最终 `tmp/.packageinfo`；虚拟包歧义/缺失 → `FATAL`。
   4. `追加ExtraConfig`（条件 `has_extra_config`）：原文追加 `extraConfig`。
   5. `make defconfig`：优先 `gmake`，执行 `make -s defconfig`。
   6. `校验配置`：解析 `.config`，检查 target/subtarget/device、每个包、package/extra 的显式赋值。
@@ -574,8 +587,8 @@ class OpenWrt(Package):
 3. 逐个声明包：
    - 普通本地包：恰好 1 条，`Source-Makefile == package/<name>/Makefile`。
    - override 本地包：恰好 1 条，`Source-Makefile == package/feeds/openwrt_local/<name>/Makefile`。
-   - feed 包：恰好 1 条，`Source-Makefile` 以 `package/feeds/<feed>/` 开头。
-   - auto：恰好 1 条，来源为 `package/` 或 `package/feeds/<feed>/`。
+   - feed 包：`PackageIndex.select(name, feed=<feed>)` 命中 1 条；普通名或 `Provides:` provider 均可，provider 必须属于声明 feed。
+   - auto：`select(name)` 命中 1 条，来源为 `package/` 或 `package/feeds/<feed>/`。
    - 不满足 → `FATAL`，消息包含实际 `Source-Makefile` 与期望。
 4. 打印每个包的状态与来源。
 
@@ -768,9 +781,9 @@ README 覆盖：
 | --- | --- |
 | `test_build.py` | `BuildCtx` scoped、`Step` scope/children、结果码；`BuildTarget`、`ConditionalSteps`、`build_step` |
 | `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压；`fetchFromZip` 下载+解压；目标组合、条件求值、`getBuildPlan` 层级 |
-| `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`config=` 保存/类型；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类 |
-| `test_feeds.py` | `Feed.conf_line`/commit 校验；`write_conf`（多 feed + `src-link`）；`update -a`；`install(feed, [..])` 单命令与 `-f`；`available`/`verify_commits`；索引解析与重名 |
-| `test_openwrt.py` | 四个目标与条件步骤；dry-run 目标层级；config 源类型/非空校验、staging scope、seed 步骤；配置 target 步骤顺序；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages` |
+| `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`config=` 保存/类型；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类；虚拟包 `config_name` |
+| `test_feeds.py` | `Feed.conf_line`/commit 校验；`write_conf`（多 feed + `src-link`）；`update -a`；`install(feed, [..])` 单命令与 `-f`；虚拟包/缺失包聚合预检；`available`/`verify_commits`；索引解析、`Provides:` 与重名 |
+| `test_openwrt.py` | 四个目标与条件步骤；dry-run 目标层级；config 源类型/非空校验、staging scope、seed 步骤；配置 target 步骤顺序；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；安装预检聚合；具体 provider 生成配置；普通/override 本地包 scope；`validate_packages` 虚拟包 |
 | `test_openwrt_config.py` | seed 重命名/多文件/空文件；生成 target/package/package-config；extraConfig；make defconfig；.config 校验；diff 输出 |
 | `test_executor.py` | scope、children、重试、dry-run、默认/显式目标、`--target`、退出码 |
 | `test_examples.py` | 加载 recipe、`buildtarget`、导入无副作用 |

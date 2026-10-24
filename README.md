@@ -123,6 +123,14 @@ OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"])
 
 They are installed with a single `./scripts/feeds install -p luci luci luci-ssl`.
 
+A feed package name may also be a virtual package provided through
+`Provides:` (for example `wget` is provided by `wget-ssl` and
+`wget-nossl`).  The installer accepts the virtual name; for `CONFIG_PACKAGE_*`
+the framework resolves a concrete provider.  If all providers share one source
+Makefile, the first provider (or the declared default variant) is selected and
+a warning is logged.  Providers from different source Makefiles are rejected as
+ambiguous, so prefer an explicit concrete name in that case.
+
 ## Feeds
 
 ```python
@@ -152,6 +160,10 @@ feeds=(
   directory, and cannot carry a commit or branch. Packages from it are
   declared with `OpenWrtPackage(name, feed="myfeed")`.
 - Only declared packages are installed; `feeds install -a` is never used.
+  Before any `feeds install` runs, every declared feed package is resolved
+  against `feeds/<feed>.index`; all missing or ambiguous names are reported in
+  one failure so an invalid name cannot silently leave a feed partially
+  installed.
 
 ## Local override packages
 
@@ -235,11 +247,16 @@ After installing feeds and local packages the framework runs
 - a normal local package must resolve to `package/<name>/Makefile`;
 - an override local package must resolve to
   `package/feeds/openwrt_local/<name>/Makefile`;
-- a feed package must resolve to `package/feeds/<feed>/...`;
+- a feed package must resolve to `package/feeds/<feed>/...`; a virtual name
+  must resolve to a provider from the declared feed;
 - a bare name must resolve to a core or already installed feed package.
 
 Nothing is overwritten silently; a name collision fails unless the package was
 declared with `override=True`.
+
+Package selections written into `.config` use the resolved concrete provider
+name, so a virtual declaration never produces a nonexistent
+`CONFIG_PACKAGE_<virtual>` symbol.
 
 After `make defconfig` the generated `.config` is checked for the declared
 target/subtarget/device and every declared package. Explicit assignments from

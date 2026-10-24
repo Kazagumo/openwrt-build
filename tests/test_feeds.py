@@ -119,6 +119,105 @@ class PackageIndexTests(unittest.TestCase):
         self.assertIn("x", duplicates)
         self.assertEqual(len(duplicates["x"]), 2)
 
+    def _write_raw(self, content: str) -> str:
+        path = os.path.join(self.tmp, ".packageinfo")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        return path
+
+    def test_parse_provides_and_variants(self):
+        path = self._write_raw(
+            "Source-Makefile: feeds/packages/net/wget/Makefile\n"
+            "\n"
+            "Package: wget-ssl\n"
+            "Provides: @wget-ssl-any wget @wget-any\n"
+            "Build-Variant: ssl\n"
+            "\n"
+            "Package: wget-nossl\n"
+            "Provides: @wget-nossl-any wget @wget-any\n"
+            "Build-Variant: nossl\n"
+            "\n"
+            "@@\n"
+        )
+        index = PackageIndex.load(path)
+        self.assertEqual(index.find("wget"), ())
+        providers = index.providers("wget")
+        self.assertEqual([entry.name for entry in providers], ["wget-ssl", "wget-nossl"])
+        self.assertEqual(providers[0].provides, ("wget",))
+        self.assertEqual(providers[0].build_variant, "ssl")
+
+    def test_select_virtual_same_source_prefers_first_provider(self):
+        path = self._write_raw(
+            "Source-Makefile: feeds/packages/net/wget/Makefile\n"
+            "\n"
+            "Package: wget-ssl\n"
+            "Provides: @wget-ssl-any wget @wget-any\n"
+            "Build-Variant: ssl\n"
+            "\n"
+            "Package: wget-nossl\n"
+            "Provides: @wget-nossl-any wget @wget-any\n"
+            "Build-Variant: nossl\n"
+            "\n"
+            "@@\n"
+        )
+        index = PackageIndex.load(path)
+        selected = index.select("wget", feed="packages")
+        self.assertEqual(selected.name, "wget-ssl")
+        self.assertEqual(selected.feed, "packages")
+
+    def test_select_virtual_prefers_default_variant(self):
+        path = self._write_raw(
+            "Source-Makefile: feeds/packages/mail/msmtp/Makefile\n"
+            "\n"
+            "Package: msmtp\n"
+            "Provides: @msmtp-any msmtp-virtual\n"
+            "Build-Variant: ssl\n"
+            "Default-Variant: ssl\n"
+            "\n"
+            "Package: msmtp-nossl\n"
+            "Provides: @msmtp-nossl-any msmtp-virtual\n"
+            "Build-Variant: nossl\n"
+            "\n"
+            "@@\n"
+        )
+        index = PackageIndex.load(path)
+        self.assertEqual(
+            index.select("msmtp-virtual", feed="packages").name, "msmtp"
+        )
+
+    def test_select_virtual_across_sources_is_ambiguous(self):
+        path = self._write_raw(
+            "Source-Makefile: feeds/packages/a/a/Makefile\n"
+            "\n"
+            "Package: a\n"
+            "Provides: virtual\n"
+            "\n"
+            "@@\n"
+            "\n"
+            "Source-Makefile: feeds/packages/b/b/Makefile\n"
+            "\n"
+            "Package: b\n"
+            "Provides: virtual\n"
+            "\n"
+            "@@\n"
+        )
+        index = PackageIndex.load(path)
+        with self.assertRaises(ValueError):
+            index.select("virtual", feed="packages")
+
+    def test_select_wrong_feed_reports_location(self):
+        path = self._write_raw(
+            "Source-Makefile: feeds/luci/applications/luci-app-x/Makefile\n"
+            "\n"
+            "Package: luci-app-x\n"
+            "\n"
+            "@@\n"
+        )
+        index = PackageIndex.load(path)
+        with self.assertRaises(ValueError) as raised:
+            index.select("luci-app-x", feed="packages")
+        self.assertIn("luci", str(raised.exception))
+
 
 class FeedsConfigTests(unittest.TestCase):
     def setUp(self):
@@ -406,6 +505,64 @@ class FeedsCommandTests(unittest.TestCase):
         )
         result = self.feeds.install("luci", ["luci"])
         self.assertEqual(result.result, BUILD_FATAL)
+
+    def _write_packages_index(self) -> None:
+        path = os.path.join(self.root, "feeds", "packages.index")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "Source-Makefile: feeds/packages/net/wget/Makefile\n"
+                "\n"
+                "Package: wget-ssl\n"
+                "Provides: @wget-ssl-any wget @wget-any\n"
+                "Build-Variant: ssl\n"
+                "\n"
+                "Package: wget-nossl\n"
+                "Provides: @wget-nossl-any wget @wget-any\n"
+                "Build-Variant: nossl\n"
+                "\n"
+                "@@\n"
+                "\n"
+                "Source-Makefile: feeds/packages/admin/btop/Makefile\n"
+                "\n"
+                "Package: btop\n"
+                "\n"
+                "@@\n"
+            )
+
+    def test_install_virtual_package_batches_with_regular_packages(self):
+        self._write_packages_index()
+        captured = {}
+
+        def fake_run(args, **kwargs):
+            captured["args"] = args
+            return self._ok(args)
+
+        with mock.patch.object(run_module.subprocess, "run", fake_run):
+            result = self.feeds.install("packages", ["wget", "btop"])
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        self.assertEqual(
+            captured["args"],
+            [self.script, "install", "-p", "packages", "wget", "btop"],
+        )
+
+    def test_install_reports_every_missing_package_without_running(self):
+        self._write_packages_index()
+        with mock.patch.object(run_module.subprocess, "run") as run:
+            result = self.feeds.install("packages", ["wget", "missing", "btop"])
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("missing", result.fail_msg)
+        self.assertNotIn("wget", result.fail_msg)
+        run.assert_not_called()
+
+    def test_check_install_collects_all_problems(self):
+        self._write_packages_index()
+        problems = self.feeds.check_install(
+            "packages", ["wget", "missing", "also-missing"]
+        )
+        self.assertEqual(len(problems), 2)
+        self.assertIn("missing", problems[0])
+        self.assertIn("also-missing", problems[1])
 
     def test_verify_commits(self):
         feeds = Feeds(
