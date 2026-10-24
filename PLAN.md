@@ -1,6 +1,6 @@
 # openwrt-build 接手与改造计划
 
-> 状态：已实施（2026-10-23）
+> 状态：已实施（源码/feeds/包/配置阶段，2026-10-24）
 > 作者：接手方
 > 日期：2026-10-23
 > 适用范围：本仓库当前阶段（“包描述 + 源码拉取 + feeds 管理”），不含 OpenWrt 编译阶段
@@ -118,7 +118,8 @@
 ### 3.1 本期实现（In Scope）
 
 - 源码声明模型：`Package` / `PackageSourceCode`。
-- config 源获取：`OpenWrt(config=PackageSourceCode()...)`；`PackageSourceCode.fetchUrl` 只下载文件；动作在 OpenWrt 根目录执行，暂存 `defconfig` 或 `.config` 供后续阶段使用。
+- config 源获取：`OpenWrt(config=PackageSourceCode()...)`；动作在 `<workspace>/config` 暂存目录执行；自动选择单个文件或 `defconfig`/`.config`，并重命名为 `<openwrt>/.config`。
+- 配置生成：target/profile + 已声明 package 选择 + package 自带 config + `extraConfig`，运行 `make defconfig`，校验 `.config` 并生成 `config.diff`。
 - 自定义 feed 声明：`Feed(name, url, commit=...)`（`src-git`）与 `Feed.local(name, path)`（`src-link` 导入本地目录）；生成 `feeds.conf`；所有 feed 全量更新；commit 固定与校验。
 - OpenWrt 软件包声明：`OpenWrtPackage(Package)`，`src` 可选，新增 `override`。
 - recipe 便捷声明：`OpenWrtPackage.from_feed(feed, names: list[str], override=False) -> FeedPackages`，作为 `packages` 的一个元素携带同一 feed 的多个包。
@@ -138,7 +139,6 @@
 
 ### 3.2 本期不做（Out of Scope）
 
-- `.config` / `defconfig` 生成、`make defconfig`、校验、diff。
 - `make -j`、工具链编译、镜像生成、产物收集。
 - CI（GitHub Actions）、制品上传、发布。
 - AP3000M 的 Vendor/Patches 实际内容。
@@ -170,7 +170,8 @@ openwrt-build/
 │       ├── __init__.py              # 导出 OpenWrt、OpenWrtPackage、FeedPackages、Feed、Feeds、PackageIndex
 │       ├── target.py                # OpenWrt
 │       ├── package.py               # OpenWrtPackage
-│       └── feeds.py                 # Feed、Feeds、PackageIndex、PackageEntry
+│       ├── feeds.py                 # Feed、Feeds、PackageIndex、PackageEntry
+│       └── config.py                # seed、.config、make defconfig、校验、diff
 ├── tests/
 │   ├── __init__.py
 │   ├── test_build.py
@@ -180,10 +181,14 @@ openwrt-build/
 │   ├── test_openwrt.py
 │   ├── test_executor.py
 │   ├── test_examples.py
+│   ├── test_openwrt_config.py
 │   └── test_tools_{git,download,copy,patch,archive}.py
 ├── .build/
+│   ├── config/                      # seed 暂存目录（重命名后删除）
+│   ├── config.diff                  # diffconfig 输出
 │   ├── local-feeds/<name>/          # override 本地包的源目录（src-link 目标）
 │   └── src/openwrt/
+│       ├── .config                  # 生成的完整配置
 │       ├── feeds.conf               # 由 recipe 生成
 │       ├── feeds/<feed>/            # 全量 update 的 checkout / src-link
 │       ├── package/<name>/          # 普通本地包
@@ -202,6 +207,8 @@ recipe
                  └─ getSteps(["编译"])
                       ├─ 展开目标；ConditionalSteps 按条件包含/跳过
                       ├─ 按名称调用 @build_step 步骤工厂
+                      ├─ 配置阶段：seed 重命名 -> 生成 .config -> make defconfig
+                      │             -> 校验 -> diffconfig
                       └─ executor：scope 进目录、叶子重试、dry-run 零副作用
 ```
 
@@ -438,6 +445,7 @@ class OpenWrt(Package):
     def __init__(self, src: PackageSourceCode, *,
                  target: str, subtarget: str, profile: str,
                  config: PackageSourceCode | None = None,
+                 extraConfig: str = "",
                  feeds: tuple[Feed, ...] = (),
                  packages: tuple[OpenWrtPackage | FeedPackages | str, ...] = ())
     buildtarget: list[BuildTarget]
@@ -447,6 +455,7 @@ class OpenWrt(Package):
     def has_overrides(self) -> bool
     def has_normal_local_packages(self) -> bool
     def has_packages(self) -> bool
+    def has_extra_config(self) -> bool
     def needs_feeds(self) -> bool
     def feed_packages(self) -> tuple[OpenWrtPackage, ...]
     def local_packages(self) -> tuple[OpenWrtPackage, ...]
@@ -457,12 +466,13 @@ class OpenWrt(Package):
 - `packages` 接受 `OpenWrtPackage`、`FeedPackages`、`str`；`str` → auto；`FeedPackages` 展开为多个 feed/override 相同的 `OpenWrtPackage`。
 - 声明期校验：target/subtarget/profile 必填且非空；名称、feed 存在性、互斥、override 合法性、展开后重复声明。
 - `config` 可选；非空时必须是 `PackageSourceCode` 且至少有一个动作，否则 `TypeError` / `ValueError`。
-- config 动作使用以 OpenWrt 根目录为 `build_dir` 的 scoped `BuildCtx`；动作应产出 `<openwrt>/defconfig`（优先）或 `<openwrt>/.config`，后续生成阶段消费。
+- config 动作使用 `<workspace>/config` 暂存目录；动作产出的单个文件，或 `defconfig`/`.config`，会被自动重命名为 `<openwrt>/.config`。recipe 不需要写 `filename="defconfig"`。
+- `extraConfig` 是原始 `.config` 文本，追加在 package 自带 config 之后、`make defconfig` 之前。
 - feeds install 按 `(feed, override)` 分组：同一组只调用一次 `Feeds.install(feed, names, override=...)`；`from_feed` 声明的组天然落入同一组。
 - OpenWrt 声明四个目标：
   - `准备源码`：`获取源码`、`校验目标`、条件性的 `准备配置源`/`暂存覆盖包`；
   - `更新/安装Feeds`：条件性的写入/更新/校验/安装 feeds、覆盖包安装、本地包、索引与校验；
-  - `配置`：`["准备源码", "更新/安装Feeds"]`；
+  - `配置`：`准备源码`、`更新/安装Feeds`、条件性的 `准备Seed配置`、`生成配置`、条件性的 `追加ExtraConfig`、`make defconfig`、`校验配置`、`生成配置Diff`；
   - `编译`：`["配置"]`。
 - 条件直接写在目标声明中：
 
@@ -488,6 +498,40 @@ BuildTarget("更新/安装Feeds", [
 - 直接点名单个步骤时绕过目标条目条件；通过目标名（`准备源码`/`配置`/`编译`）获得带条件的组合。
 - `OpenWrt` 不重写 `getActions()`，继承 `Package` 的兼容别名。
 - `feeds.conf` 写入位置在 OpenWrt 树内，随 `.build/` 一起丢弃。
+
+### 5.5.1 配置阶段（`lib/openwrt/config.py`）
+
+```python
+class OpenWrtPackage(Package):
+    def __init__(..., config: str = "")
+
+class OpenWrt(Package):
+    extraConfig: str
+    def has_extra_config(self) -> bool
+```
+
+- `OpenWrtPackage.config` 是原始 `.config` 文本，不自动加 `CONFIG_PACKAGE_` 前缀；通常为 `CONFIG_X=value`。
+- 流程：
+  1. `准备配置源`：
+     - 删除 `<workspace>/config`；
+     - 在 `<workspace>/config` 中执行 config 源的 actions。
+  2. `准备Seed配置`（条件 `has_config`）：
+     - 选择 `<workspace>/config` 中的 `defconfig`（优先）或 `.config`；
+     - 没有约定名时，若只有一个普通文件则选它；
+     - 多个文件且无约定名 -> `FATAL`，列出候选；
+     - 空文件/缺失 -> `FATAL`；
+     - 将选中文件移动为 `<openwrt>/.config`，成功后删除暂存目录。
+  3. `生成配置`：
+     - 保留 `.config` seed 内容；
+     - 追加 `CONFIG_TARGET_<target>=y`、`CONFIG_TARGET_<target>_<subtarget>=y`、`CONFIG_TARGET_<target>_<subtarget>_DEVICE_<profile_slug>=y`；
+     - 追加每个声明包的 `CONFIG_PACKAGE_<name>=y`；
+     - 追加每个包的 `OpenWrtPackage.config` 原文。
+  4. `追加ExtraConfig`（条件 `has_extra_config`）：原文追加 `extraConfig`。
+  5. `make defconfig`：优先 `gmake`，执行 `make -s defconfig`。
+  6. `校验配置`：解析 `.config`，检查 target/subtarget/device、每个包、package/extra 的显式赋值。
+  7. `生成配置Diff`：运行 `scripts/diffconfig.sh`，输出 `<workspace>/config.diff`；macOS 用 `make -> gmake` PATH shim。
+- `.packageinfo` 的 `Config:` 是 Kconfig `source` 片段，`prepare-tmpinfo` 已写入 `tmp/.config-package.in`；不直接追加到 `.config`。
+- `profile_slug = re.sub(r"[^a-z0-9]+", "_", profile.lower()).strip("_")`。
 
 ### 5.6 校验（`OpenWrt.validate_packages`）
 
@@ -620,11 +664,11 @@ README 覆盖：
 | 旧 API | 新 API |
 | --- | --- |
 | `Package(src)` | `Package(name, src=None, *, depends)`（无 `description`） |
-| `OpenWrt(src, packages)` | `OpenWrt(src, *, target, subtarget, profile, feeds, packages)` |
+| `OpenWrt(src, packages)` | `OpenWrt(src, *, target, subtarget, profile, config=None, extraConfig="", feeds, packages)` |
 | — | `Feed(name, url, *, commit="", type="src-git")` |
 | — | `Feed.local(name, path) -> Feed`（`src-link`） |
 | — | `OpenWrtPackage.from_feed(feed, names: list[str], override=False) -> FeedPackages` |
-| — | `OpenWrtPackage(name, src=None, *, feed=None, path=None, override=False)` |
+| — | `OpenWrtPackage(name, src=None, *, feed=None, path=None, override=False, config="")` |
 | — | `Feeds.install(feed, packages, *, override=False)` |
 | `packages=[Package | str]` | `packages=[OpenWrtPackage | FeedPackages | str]` |
 | `fetchFromGithub(owner, dest, repo, rev)` | `fetchFromGithub(owner, repo, dest="", *, rev)` |
@@ -634,6 +678,7 @@ README 覆盖：
 | — | `@build_step("名称")` |
 | — | `Package.getBuildTarget(name) -> BuildTarget` |
 | — | `Package.getBuildPlan(names) -> list[BuildPlanTarget | BuildPlanStep]` |
+| — | `lib/openwrt/config.py`: `prepare_seed_config`、`write_generated_config`、`make_defconfig`、`validate_config`、`diff_config` |
 | — | `Package.getSteps(names: list[str]) -> list[Step]` |
 | `BuildCtx(未实现)` | `BuildCtx(workspace=".build", *, build_dir=None, dry_run=False, retries=3)` |
 | `Package.fetch(ctx, retries)` | `lib.executor.callBuildTarget(buildable, target_name=None, *, argv=None)` |
@@ -677,9 +722,10 @@ README 覆盖：
 | --- | --- |
 | `test_build.py` | `BuildCtx` scoped、`Step` scope/children、结果码；`BuildTarget`、`ConditionalSteps`、`build_step` |
 | `test_package.py` | `dest=""`、校验、动作顺序、无 `description`；`fetchUrl` 单文件下载/文件名覆盖/不解压；`fetchFromZip` 下载+解压；目标组合、条件求值、`getBuildPlan` 层级 |
-| `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类 |
+| `test_openwrt_package.py` | 四形态互斥；`override` 合法性；`config=` 保存/类型；`from_feed` 展开与组内重名；`is_local_override`/`expected_source`；resolve 分类 |
 | `test_feeds.py` | `Feed.conf_line`/commit 校验；`write_conf`（多 feed + `src-link`）；`update -a`；`install(feed, [..])` 单命令与 `-f`；`available`/`verify_commits`；索引解析与重名 |
-| `test_openwrt.py` | 四个目标与条件步骤；dry-run 目标层级；config 源类型/非空校验与 `prepare config` scope；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages` |
+| `test_openwrt.py` | 四个目标与条件步骤；dry-run 目标层级；config 源类型/非空校验、staging scope、seed 步骤；配置 target 步骤顺序；`packages` 展开 `FeedPackages`；同一 feed 只触发一次 install；普通/override 本地包 scope；`validate_packages` |
+| `test_openwrt_config.py` | seed 重命名/多文件/空文件；生成 target/package/package-config；extraConfig；make defconfig；.config 校验；diff 输出 |
 | `test_executor.py` | scope、children、重试、dry-run、默认/显式目标、`--target`、退出码 |
 | `test_examples.py` | 加载 recipe、`buildtarget`、导入无副作用 |
 | `test_tools_*` | git（本地 bare 仓库）、download、copy、patch、archive 解压；不联网 |
@@ -700,11 +746,13 @@ README 覆盖：
 7. `lib/openwrt/target.py`：动作编排、本地 feed 落位、`prepare-tmpinfo`、校验。
 8. `BuildTarget`/`ConditionalSteps`/`@build_step`；`Package.getBuildTarget`/`getSteps`。
 9. `OpenWrt.buildtarget` 与条件方法；步骤工厂按名称注册。
-10. config 源：`PackageSourceCode.fetchUrl`、`OpenWrt.config`、`prepare config` Step。
-11. `lib/executor.py`：`callBuildTarget`、`--target`。
-12. `examples/*` + `examples/packages/hello`。
-13. `README.md`。
-14. 测试、dry-run 与提交。
+10. config 源：`PackageSourceCode.fetchUrl`、`OpenWrt.config`、staging 与 seed 重命名。
+11. `lib/openwrt/config.py`：`.config` 生成、`make defconfig`、校验、diff。
+12. `OpenWrtPackage.config`、`OpenWrt.extraConfig` 与配置 target 步骤。
+13. `lib/executor.py`：`callBuildTarget`、`--target`。
+14. `examples/*` + `examples/packages/hello`。
+15. `README.md`。
+16. 测试、dry-run 与提交。
 
 ---
 
@@ -717,6 +765,12 @@ python3 examples/x86_64_generic.py --dry-run
 python3 examples/x86_64_generic.py --dry-run --target 准备源码
 python3 examples/x86_64_generic.py --dry-run --target 配置
 git status --short
+
+# 配置产物
+test -f .build/src/openwrt/.config
+grep -q '^CONFIG_TARGET_x86_64_DEVICE_generic=y$' .build/src/openwrt/.config
+grep -q '^CONFIG_PACKAGE_dropbear=y$' .build/src/openwrt/.config
+test -s .build/config.diff
 
 # Linux 构建机
 python3 examples/x86_64_generic.py
@@ -740,12 +794,13 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 ### 11.1 已确认假设
 
 - 构建机为 Ubuntu 24.04 x86_64，Python ≥3.10，装有 git、GNU make ≥4、perl 与下载器，可出网；macOS 上用 `gmake`。
-- 本期只做源码/feeds/包准备，不编译；generic x86_64 是测试目标。
+- 本期做源码/feeds/包准备和配置阶段（`.config`、`make defconfig`、校验、diff），不编译；generic x86_64 是测试目标。
 - 多 feed 全部 update（含未引用）；安装只针对声明的包；同一 feed 多包一次命令。
 - 自定义 feed 由 recipe 声明并生成 `feeds.conf`；commit 用 `^<sha>` 固定并二次校验。
 - 普通本地包在 `package/<name>`；override 本地包走 `src-link` 本地 feed，不删除核心源。
 - 任何重名默认 `FATAL`；只有 `override=True` 才通过 `feeds install -f` + `scan.awk` 覆盖。
-- config 源是 `PackageSourceCode`；动作在 OpenWrt 根目录执行，`fetchUrl` 只下载文件、不解压；约定产出 `<openwrt>/defconfig` 或 `.config`。
+- config 源是 `PackageSourceCode`；动作在 `<workspace>/config` 执行；单文件或 `defconfig`/`.config` 自动重命名为 `<openwrt>/.config`，recipe 无需 `filename`。
+- `OpenWrtPackage.config` 与 `OpenWrt.extraConfig` 原文追加；`.packageinfo` 的 `Config:` 由 `prepare-tmpinfo`/`make defconfig` 处理。
 - `fetchFromZip` 按扩展名解压 `.zip`/`.tar`/`.tar.gz`/`.tar.xz` 到 `dest`，保留归档内相对路径，不保留压缩包；绝对路径、`..`、越界链接和设备文件视为 `FATAL`。
 - `buildtarget` 统一为 `list[BuildTarget]`，默认目标为最后一个；`ConditionalSteps` 合并同条件、连续的步骤，条件方法返回 `bool`。
 
@@ -767,10 +822,9 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 
 ## 12. 后续阶段（本期之外）
 
-1. Config 阶段（进行中）：已支持 config 源暂存；后续生成/校验 `.config`，把已落位包映射进去，并用 `scripts/diffconfig.sh` 输出 diff。
-2. Build 阶段：`make -j$(nproc)`。
-3. Image 阶段：产物收集、校验和、命名。
-4. 发布：CI 或构建机脚本化，AP3000M 资产接入。
+1. Build 阶段：`make -j$(nproc)`。
+2. Image 阶段：产物收集、校验和、命名。
+3. 发布：CI 或构建机脚本化，AP3000M 资产接入。
 
 扩展方式：新增阶段作为新的 `Step` 列表挂在 `OpenWrt` 上，由 executor 统一重试、scope 与日志。
 
@@ -810,3 +864,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-24 | 接手方 | `getActions` 重构：新增 `BuildTarget`/`ConditionalSteps`/`@build_step`；`Package` 支持 `getBuildTarget`/`getSteps`；OpenWrt 声明“准备源码/更新安装Feeds/配置/编译”；executor 增加 `callBuildTarget` 与 `--target` |
 | 2026-10-24 | 接手方 | dry-run 改为基于 `getBuildPlan` 输出目标层级（`target 编译 → target 配置 → ...`），执行步骤仍由同一计划扁平化得到 |
 | 2026-10-24 | 接手方 | dry-run 渲染改为树形：`├─`/`└─`、目标/步骤名分层、相对 `cwd:`、头部目标计数；TTY 下自动着色 |
+| 2026-10-24 | 接手方 | 实现配置阶段：config 源在 `<workspace>/config` 暂存并自动选择单文件/`defconfig`/`.config` 重命名为 `.config`；生成 target/profile/package 配置、package `config=` 与 `extraConfig`；`make defconfig`、校验与 `config.diff` |

@@ -114,6 +114,14 @@ class OpenWrtPackageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             OpenWrtPackage("x", PackageSourceCode())
 
+    def test_package_config_is_stored(self):
+        package = OpenWrtPackage("zlib", config="CONFIG_ZLIB_X=y\n")
+        self.assertEqual(package.config, "CONFIG_ZLIB_X=y\n")
+
+    def test_package_config_must_be_a_string(self):
+        with self.assertRaises(TypeError):
+            OpenWrtPackage("zlib", config=1)  # type: ignore[arg-type]
+
     def test_from_feed(self):
         group = OpenWrtPackage.from_feed("luci", ["luci", "luci-ssl"])
         self.assertIsInstance(group, FeedPackages)

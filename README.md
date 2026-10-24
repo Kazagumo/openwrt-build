@@ -1,10 +1,10 @@
 # openwrt-build
 
 Declarative Python framework that prepares an OpenWrt source tree, custom
-feeds, packages and a seed configuration for a firmware build. This phase
-covers source/feed preparation, archive extraction, config source staging and
-package validation; it does not generate `.config`, run `make defconfig` or
-run `make -j` yet.
+feeds, packages and a configuration for a firmware build. This phase covers
+source/feed preparation, archive extraction, package validation, `.config`
+generation, `make defconfig`, config validation and diff. It does not run
+`make -j`, build images or compile the firmware yet.
 
 ## Requirements
 
@@ -38,7 +38,6 @@ named steps (declared with `@build_step("名称")`) and previously declared
 targets:
 
 ```python
-BuildTarget("配置", ["准备源码", "更新/安装Feeds"]),
 BuildTarget("编译", ["配置"]),
 ```
 
@@ -48,7 +47,7 @@ OpenWrt currently declares:
 | --- | --- |
 | `准备源码` | 获取源码、校验目标、config 源、override 包暂存 |
 | `更新/安装Feeds` | feeds 写入/更新/安装、本地包、包索引与校验 |
-| `配置` | `准备源码` + `更新/安装Feeds` |
+| `配置` | `准备源码` + `更新/安装Feeds` + seed 重命名、配置生成、`make defconfig`、校验、diff |
 | `编译` | `配置`（目前没有额外编译步骤） |
 
 - The default target is the last declared one (`编译`).
@@ -94,11 +93,13 @@ Everything is written under `.build/`:
 
 ```text
 .build/
+├── config/                    # config seed staging (removed after rename)
+├── config.diff                # generated diffconfig output
 ├── local-feeds/<name>/        # sources of override local packages (src-link feed)
 └── src/openwrt/               # OpenWrt source tree
+    ├── .config                # generated complete config
     ├── feeds.conf             # generated from the recipe
     ├── feeds/<feed>/          # all declared feeds are updated
-    ├── defconfig              # optional staged config source
     ├── package/<name>/        # normal local packages
     ├── package/feeds/<feed>/  # installed feed packages
     └── tmp/.packageinfo       # authoritative package index
@@ -174,24 +175,49 @@ extensions are `.zip`, `.tar`, `.tar.gz`/`.tgz` and `.tar.xz`/`.txz`.
 
 ## Config source
 
-A recipe can stage a seed configuration in the OpenWrt tree:
+A recipe can stage a seed configuration without naming the file:
 
 ```python
 config=PackageSourceCode().fetchUrl(
-    "https://example.com/x86_64_generic_defconfig",
-    filename="defconfig",
+    "https://example.com/x86_64_generic_defconfig"
 ),
 ```
 
-- `OpenWrt(config=...)` accepts a `PackageSourceCode`. Its actions run with the
-  OpenWrt root as `build_dir`, after the source tree has been laid out and
-  before any feeds work.
-- `fetchUrl(url, dest="", *, filename="", sha256="")` downloads one file and
-  never unpacks it. `dest` is a directory relative to the OpenWrt root;
-  `filename` overrides the URL basename.
-- The canonical names are `<openwrt>/defconfig` (preferred seed) and
-  `<openwrt>/.config`. Generation, validation and diff of `.config` are not
-  implemented yet.
+- `OpenWrt(config=...)` accepts a `PackageSourceCode`. Its actions run in the
+  dedicated staging directory `<workspace>/config`, not in the OpenWrt root.
+- The framework picks the seed automatically:
+  - a single file of any name is used;
+  - if there are several files, `defconfig` then `.config` disambiguate;
+  - otherwise the task fails and lists the candidates.
+- The chosen file is moved to `<openwrt>/.config`; `filename="defconfig"` is
+  not required.
+- `config=None` ignores any existing `defconfig`/`.config` and generates from
+  an empty base.
+
+## Config generation
+
+On the `配置` target the framework:
+
+1. Moves the seed to `<openwrt>/.config` (if declared).
+2. Appends target/profile selections and `CONFIG_PACKAGE_<name>=y` for every
+   declared package.
+3. Appends each package's own raw config lines:
+
+```python
+OpenWrtPackage("zlib", config="CONFIG_ZLIB_NG_OPTIMIZE=y"),
+```
+
+   These lines are appended verbatim; no `CONFIG_PACKAGE_` prefix is added.
+4. Appends `OpenWrt(extraConfig="...")` verbatim, if non-empty.
+5. Runs `make -s defconfig` (prefers `gmake` on macOS).
+6. Validates target/profile, package selections, and explicit package/extra
+   assignments.
+7. Runs `scripts/diffconfig.sh` and writes `<workspace>/config.diff`.
+
+`.packageinfo` `Config:` sections are Kconfig `source ...` fragments, not
+`.config` assignments. `make -s prepare-tmpinfo` already puts them into
+`tmp/.config-package.in`; selecting `CONFIG_PACKAGE_<name>=y` lets
+`make defconfig` handle them. They are not appended raw to `.config`.
 
 ## Validation
 
@@ -207,6 +233,10 @@ After installing feeds and local packages the framework runs
 
 Nothing is overwritten silently; a name collision fails unless the package was
 declared with `override=True`.
+
+After `make defconfig` the generated `.config` is checked for the declared
+target/subtarget/device and every declared package. Explicit assignments from
+package `config=` and `extraConfig` must survive with their declared values.
 
 ## Tests
 
@@ -228,13 +258,12 @@ lib/
 └── openwrt/
     ├── target.py            # OpenWrt target, conditions and validation
     ├── package.py           # OpenWrtPackage, FeedPackages
-    └── feeds.py             # Feed, Feeds, PackageIndex
+    ├── feeds.py             # Feed, Feeds, PackageIndex
+    └── config.py            # seed, .config generation, make defconfig, diff
 ```
 
 ## Known limitations
 
-- `.config` generation, `make defconfig`, config validation and diff are not
-  implemented; only the config source is staged.
 - Compilation and image collection are not implemented.
 - No file lock; do not run two builds against the same `.build/` concurrently.
 - Removing or changing a feed's commit may require deleting

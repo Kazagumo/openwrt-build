@@ -50,9 +50,12 @@ class OpenWrtPackage(Package):
         feed: Optional[str] = None,
         path: Optional[str] = None,
         override: bool = False,
+        config: str = "",
     ) -> None:
         if not isinstance(override, bool):
             raise ValueError("override must be a bool")
+        if not isinstance(config, str):
+            raise TypeError("config must be a string")
 
         provided = sum(value is not None for value in (src, path, feed))
         if provided > 1:
@@ -82,6 +85,7 @@ class OpenWrtPackage(Package):
         self.feed = feed
         self.path = path
         self.override = override
+        self.config = config
 
         if self.kind == "auto" and override:
             raise ValueError(

@@ -23,7 +23,7 @@ from lib.package import PackageSourceCode
 from tests.helpers import write_packageinfo
 
 
-def make_openwrt(packages, feeds=(), config=None):
+def make_openwrt(packages, feeds=(), config=None, extraConfig=""):
     src = PackageSourceCode().fetchFromGithub(
         owner="openwrt", repo="openwrt", dest="openwrt", rev="deadbeef"
     )
@@ -33,6 +33,7 @@ def make_openwrt(packages, feeds=(), config=None):
         subtarget="64",
         profile="Generic",
         config=config,
+        extraConfig=extraConfig,
         feeds=feeds,
         packages=packages,
     )
@@ -68,10 +69,18 @@ class OpenWrtDeclarationTests(unittest.TestCase):
             [target.target_name for target in firmware.buildtarget],
             ["准备源码", "更新/安装Feeds", "配置", "编译"],
         )
+        config_target = firmware.getBuildTarget("配置")
         self.assertEqual(
-            firmware.getBuildTarget("配置").target_steps,
+            config_target.target_steps[:2],
             ["准备源码", "更新/安装Feeds"],
         )
+        for name in (
+            "生成配置",
+            "make defconfig",
+            "校验配置",
+            "生成配置Diff",
+        ):
+            self.assertIn(name, config_target.target_steps)
         self.assertEqual(
             firmware.getBuildTarget("编译").target_steps,
             ["配置"],
@@ -102,7 +111,7 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         self.assertIn("target 编译", lines)
         self.assertIn("└─ target 配置", lines)
         self.assertIn("   ├─ target 准备源码", lines)
-        self.assertIn("   └─ target 更新/安装Feeds", lines)
+        self.assertIn("   ├─ target 更新/安装Feeds", lines)
         self.assertIn("   │  ├─ 获取源码", lines)
         self.assertIn("   │  └─ 校验目标", lines)
         self.assertIn("cwd:", text)
@@ -123,7 +132,7 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         self.assertEqual(code, BUILD_SUCCESS)
         lines = output.getvalue().splitlines()
         self.assertIn(
-            "└─ target 更新/安装Feeds  (no enabled steps)", lines
+            "├─ target 更新/安装Feeds  (no enabled steps)", lines
         )
 
     def test_source_target_skips_empty_conditions(self):
@@ -300,7 +309,7 @@ class OpenWrtDeclarationTests(unittest.TestCase):
             [step.description for step in config.getActions()],
         )
 
-    def test_config_step_scope_is_openwrt_root(self):
+    def test_config_step_scope_is_staging_dir(self):
         config = PackageSourceCode().copyFiles(
             source=self._seed_config(), dest=""
         )
@@ -308,20 +317,23 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         step = self._config_step(firmware)
         self.assertEqual(
             step.scope(BuildCtx(self.tmp)),
-            os.path.join(self.tmp, "src", "openwrt"),
+            os.path.join(self.tmp, "config"),
         )
 
-    def test_config_actions_run_in_openwrt_root(self):
+    def test_config_actions_run_in_staging_dir(self):
         config = PackageSourceCode().copyFiles(
             source=self._seed_config(), dest=""
         )
         firmware = make_openwrt([], config=config)
         result = execute_steps([self._config_step(firmware)], BuildCtx(self.tmp))
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
-        target = os.path.join(
-            self.tmp, "src", "openwrt", "seed.defconfig"
-        )
+        target = os.path.join(self.tmp, "config", "seed.defconfig")
         self.assertTrue(os.path.isfile(target))
+        self.assertFalse(
+            os.path.exists(
+                os.path.join(self.tmp, "src", "openwrt", "seed.defconfig")
+            )
+        )
 
     def test_config_must_be_package_source_code(self):
         with self.assertRaises(TypeError):

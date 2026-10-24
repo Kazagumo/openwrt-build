@@ -15,8 +15,10 @@ from lib.build import (
     build_step,
 )
 from lib.package import Package, PackageSourceCode
+from lib.tools.copy import remove_path
 from lib.tools.git import is_tracked
 
+from . import config as config_tools
 from .feeds import LOCAL_FEED, Feed, Feeds, PackageIndex
 from .package import FeedPackages, OpenWrtPackage
 
@@ -38,6 +40,7 @@ class OpenWrt(Package):
         subtarget: str = "",
         profile: str = "",
         config: Optional[PackageSourceCode] = None,
+        extraConfig: str = "",
         feeds: Iterable = (),
         packages: Iterable = (),
     ) -> None:
@@ -56,6 +59,8 @@ class OpenWrt(Package):
                 raise TypeError("config must be a PackageSourceCode")
             if not config.getActions():
                 raise ValueError("config source has no actions")
+        if not isinstance(extraConfig, str):
+            raise TypeError("extraConfig must be a string")
 
         super().__init__("openwrt", src)
 
@@ -63,6 +68,7 @@ class OpenWrt(Package):
         self.subtarget = subtarget
         self.profile = profile
         self.config = config
+        self.extraConfig = extraConfig
         self.feeds = tuple(feeds)
         for feed in self.feeds:
             if not isinstance(feed, Feed):
@@ -128,7 +134,25 @@ class OpenWrt(Package):
                     ),
                 ],
             ),
-            BuildTarget("配置", ["准备源码", "更新/安装Feeds"]),
+            BuildTarget(
+                "配置",
+                [
+                    "准备源码",
+                    "更新/安装Feeds",
+                    ConditionalSteps(
+                        when=self.has_config,
+                        steps=["准备Seed配置"],
+                    ),
+                    "生成配置",
+                    ConditionalSteps(
+                        when=self.has_extra_config,
+                        steps=["追加ExtraConfig"],
+                    ),
+                    "make defconfig",
+                    "校验配置",
+                    "生成配置Diff",
+                ],
+            ),
             BuildTarget("编译", ["配置"]),
         ]
         self._validate_buildtargets()
@@ -197,6 +221,9 @@ class OpenWrt(Package):
     def has_packages(self) -> bool:
         return bool(self.packages)
 
+    def has_extra_config(self) -> bool:
+        return bool(self.extraConfig.strip())
+
     def needs_feeds(self) -> bool:
         return (
             self.has_feeds()
@@ -234,13 +261,115 @@ class OpenWrt(Package):
     def _config_steps(self) -> list[Step]:
         if self.config is None:
             return []
+
+        def seed_dir(ctx: BuildCtx) -> str:
+            return os.path.join(ctx.getWorkspace(), config_tools.SEED_DIR)
+
+        def clean(ctx: BuildCtx) -> BuildResult:
+            path = seed_dir(ctx)
+            try:
+                if os.path.lexists(path):
+                    remove_path(path)
+            except OSError as exc:
+                return BuildResult.fatal(
+                    f"cannot clean config seed directory {path}: {exc}"
+                )
+            return BuildResult.success()
+
         return [
+            Step("clean config seed", clean),
             Step(
                 "prepare config",
-                scope=lambda ctx: self._root(ctx, self.src),
+                scope=seed_dir,
                 children=tuple(self.config.getActions()),
+            ),
+        ]
+
+    @build_step("准备Seed配置")
+    def _prepare_seed_steps(self) -> list[Step]:
+        if self.config is None:
+            return []
+
+        def prepare(ctx: BuildCtx) -> BuildResult:
+            staging = os.path.join(
+                ctx.getWorkspace(), config_tools.SEED_DIR
+            )
+            return config_tools.prepare_seed_config(
+                staging, self._root(ctx, self.src)
+            )
+
+        return [Step("prepare seed config", prepare)]
+
+    @build_step("生成配置")
+    def _generate_config_steps(self) -> list[Step]:
+        packages = [
+            (pkg.name, pkg.config) for pkg in self.packages
+        ]
+
+        def generate(ctx: BuildCtx) -> BuildResult:
+            return config_tools.write_generated_config(
+                self._root(ctx, self.src),
+                target=self.target,
+                subtarget=self.subtarget,
+                profile=self.profile,
+                packages=packages,
+                seed_required=self.config is not None,
+            )
+
+        return [Step("generate .config", generate)]
+
+    @build_step("追加ExtraConfig")
+    def _append_extra_config_steps(self) -> list[Step]:
+        if not self.has_extra_config():
+            return []
+
+        def append(ctx: BuildCtx) -> BuildResult:
+            return config_tools.append_extra_config(
+                self._root(ctx, self.src), self.extraConfig
+            )
+
+        return [Step("append extra config", append)]
+
+    @build_step("make defconfig")
+    def _defconfig_steps(self) -> list[Step]:
+        return [
+            Step(
+                "make -s defconfig",
+                lambda ctx: config_tools.make_defconfig(
+                    self._root(ctx, self.src)
+                ),
             )
         ]
+
+    @build_step("校验配置")
+    def _validate_config_steps(self) -> list[Step]:
+        packages = [
+            (pkg.name, pkg.config) for pkg in self.packages
+        ]
+
+        def validate(ctx: BuildCtx) -> BuildResult:
+            return config_tools.validate_config(
+                self._root(ctx, self.src),
+                target=self.target,
+                subtarget=self.subtarget,
+                profile=self.profile,
+                packages=packages,
+                extra=self.extraConfig,
+            )
+
+        return [Step("validate .config", validate)]
+
+    @build_step("生成配置Diff")
+    def _config_diff_steps(self) -> list[Step]:
+        def diff(ctx: BuildCtx) -> BuildResult:
+            output = os.path.join(
+                ctx.getWorkspace(), config_tools.DIFF_NAME
+            )
+            return config_tools.diff_config(
+                self._root(ctx, self.src), output
+            )
+
+        return [Step("generate config diff", diff)]
 
     @build_step("暂存覆盖包")
     def _local_override_steps(self) -> list[Step]:
