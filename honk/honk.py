@@ -7,7 +7,8 @@ the honk source tree.
 ``honk.py`` is a preparation recipe, not an OpenWrt firmware recipe:
 
 1. fetch ``kenzok8/openwrt-honk`` (first) and ``daeuniverse/honk``;
-2. install the pinned Rust toolchains and ``bpf-linker``;
+2. download the pinned Zig and prebuilt ``bpf-linker``, and install the
+   pinned Rust toolchains;
 3. build and verify the eBPF object;
 4. cross-compile ``honk-core`` for ``HONK_ARCH``;
 5. copy the binary and LICENSE into ``openwrt-honk/honk/files/``;
@@ -16,17 +17,26 @@ the honk source tree.
 7. optionally copy the prepared ``openwrt-honk`` tree into ``HONK_output``.
 
 Prerequisites (Linux build host, see upstream documentation): Rust/rustup,
-Cargo, Zig 0.14.1, Clang/LLVM, CMake, pkg-config, binutils/readelf, a C/C++
-toolchain and network access to GitHub and crates.io.
+Cargo, Clang/LLVM, CMake, pkg-config, binutils/readelf, zstd, tar, a C/C++
+toolchain and network access to GitHub and crates.io.  Zig and bpf-linker are
+downloaded automatically from their pinned upstream releases.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import platform
 import re
 import shutil
+import sys
+import tarfile
 from typing import Optional
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from lib.build import (
     BUILD_SUCCESS,
@@ -39,6 +49,7 @@ from lib.build import (
 from lib.executor import callBuildTarget
 from lib.package import Package, PackageSourceCode
 from lib.tools import run as run_tools
+from lib.tools.download import download_file
 
 log = logging.getLogger("openwrt-build")
 
@@ -71,9 +82,10 @@ class HonkBuilder(Package):
         "git",
         "rustup",
         "cargo",
-        "zig",
         "readelf",
         "file",
+        "zstd",
+        "tar",
         "cmake",
         "pkg-config",
         "cc",
@@ -134,6 +146,7 @@ class HonkBuilder(Package):
         self.required_tools = tuple(required_tools)
         self.build_timeout = build_timeout
         self.query_timeout = query_timeout
+        self.jobs = os.cpu_count() or 1
 
         super().__init__("honk", src)
 
@@ -143,6 +156,7 @@ class HonkBuilder(Package):
                 "安装工具链",
                 [
                     "检查构建环境",
+                    "安装Zig",
                     "安装Rust工具链",
                     "安装bpf-linker",
                 ],
@@ -283,6 +297,84 @@ class HonkBuilder(Package):
             self._openwrt_honk_root(ctx), "honk", "files"
         )
 
+    def _tools_root(self, ctx) -> str:
+        return os.path.join(ctx.getWorkspace(), "tools")
+
+    def _bpf_linker_bin(self, ctx) -> str:
+        return os.path.join(self._tools_root(ctx), "bin")
+
+    def _zig_dir(self, ctx) -> str:
+        return os.path.join(self._tools_root(ctx), "zig")
+
+    def _with_tool_path(
+        self, ctx, env: dict[str, str]
+    ) -> dict[str, str]:
+        current = env.get("PATH", "")
+        env["PATH"] = os.pathsep.join(
+            part
+            for part in (
+                self._bpf_linker_bin(ctx),
+                self._zig_dir(ctx),
+                current,
+            )
+            if part
+        )
+        return env
+
+    def _cargo_env(self, ctx) -> dict[str, str]:
+        env = self._with_tool_path(ctx, self._clean_rust_env())
+        # Nested cargo invocations from build.rs inherit this value too.
+        env["CARGO_BUILD_JOBS"] = str(self.jobs)
+        return env
+
+    @staticmethod
+    def _host_bpf_linker_asset() -> str:
+        """Return the release asset triple for the build host."""
+        system = platform.system()
+        machine = platform.machine().lower()
+        if machine in ("x86_64", "amd64"):
+            arch = "x86_64"
+        elif machine in ("aarch64", "arm64"):
+            arch = "aarch64"
+        else:
+            raise ValueError(
+                "bpf-linker has no prebuilt release for this host "
+                f"architecture: {platform.machine()!r}"
+            )
+
+        if system == "Linux":
+            return f"{arch}-unknown-linux-musl"
+        if system == "Darwin":
+            return f"{arch}-apple-darwin"
+        raise ValueError(
+            "bpf-linker prebuilt releases are supported only for Linux "
+            f"and macOS hosts, not {system!r}"
+        )
+
+    @staticmethod
+    def _host_zig_key() -> str:
+        """Return the ziglang.org release key for the build host."""
+        system = platform.system()
+        machine = platform.machine().lower()
+        if machine in ("x86_64", "amd64"):
+            arch = "x86_64"
+        elif machine in ("aarch64", "arm64"):
+            arch = "aarch64"
+        else:
+            raise ValueError(
+                "Zig has no prebuilt release for this host architecture: "
+                f"{platform.machine()!r}"
+            )
+
+        if system == "Linux":
+            return f"{arch}-linux"
+        if system == "Darwin":
+            return f"{arch}-macos"
+        raise ValueError(
+            "Zig prebuilt releases are supported only for Linux and "
+            f"macOS hosts, not {system!r}"
+        )
+
     @staticmethod
     def _scope(relative: str):
         return lambda ctx: relative
@@ -291,6 +383,10 @@ class HonkBuilder(Package):
     @build_step("检查构建环境")
     def _check_environment_steps(self) -> list[Step]:
         return [Step("check host build tools", self._check_host_tools)]
+
+    @build_step("安装Zig")
+    def _install_zig_steps(self) -> list[Step]:
+        return [Step("download pinned Zig", self._install_zig)]
 
     @build_step("安装Rust工具链")
     def _install_toolchains_steps(self) -> list[Step]:
@@ -306,7 +402,7 @@ class HonkBuilder(Package):
     def _install_bpf_linker_steps(self) -> list[Step]:
         return [
             Step(
-                "install pinned bpf-linker",
+                "download pinned bpf-linker",
                 self._install_bpf_linker,
                 scope=self._scope(self.honk_src_dir),
             )
@@ -374,10 +470,13 @@ class HonkBuilder(Package):
                 "missing build tools: "
                 + ", ".join(missing)
                 + "; install the packages listed in "
-                "honk-src/doc/zh/how-to-start.md. Zig 0.14.1 is required "
-                "for the musl cross build."
+                "honk-src/doc/zh/how-to-start.md. Zig and bpf-linker are "
+                "downloaded from their pinned releases; no system Zig, "
+                "cargo install, or host LLVM build is needed."
             )
+        return BuildResult.success()
 
+    def _install_zig(self, ctx) -> BuildResult:
         pins_path = os.path.join(
             self._openwrt_honk_root(ctx), "ci", "pins.env"
         )
@@ -387,28 +486,124 @@ class HonkBuilder(Package):
             return BuildResult.fatal(
                 f"cannot read {pins_path}: {exc}; run 准备源码 first"
             )
-        expected_zig = pins.get("ZIG_VERSION", "")
-        if not expected_zig:
+
+        version = pins.get("ZIG_VERSION", "")
+        if not version:
             return BuildResult.fatal(
                 f"{pins_path} does not pin ZIG_VERSION"
             )
 
+        try:
+            host = self._host_zig_key()
+        except ValueError as exc:
+            return BuildResult.fatal(str(exc))
+
+        tools = self._tools_root(ctx)
+        try:
+            os.makedirs(tools, exist_ok=True)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot create tools directory {tools}: {exc}"
+            )
+
+        index_path = os.path.join(tools, "zig-index.json")
+        result = download_file(
+            "https://ziglang.org/download/index.json", index_path
+        )
+        if result.result != BUILD_SUCCESS:
+            return result
+
+        try:
+            index = json.loads(self._read_text(index_path))
+            entry = index[version][host]
+            tarball = entry["tarball"]
+            checksum = entry.get("shasum", "")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return BuildResult.fatal(
+                f"cannot resolve Zig {version} for {host} from "
+                f"{index_path}: {exc}"
+            )
+        if not checksum:
+            return BuildResult.fatal(
+                f"Zig {version} {host} has no published checksum"
+            )
+
+        archive = os.path.join(tools, f"zig-{host}-{version}.tar.xz")
+        result = download_file(tarball, archive, sha256=checksum)
+        if result.result != BUILD_SUCCESS:
+            return result
+
+        extract_dir = os.path.join(tools, ".zig-extract")
+        try:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            with tarfile.open(archive, "r:xz") as handle:
+                handle.extractall(extract_dir)
+        except (OSError, tarfile.TarError) as exc:
+            return BuildResult.fatal(
+                f"cannot extract {archive}: {exc}"
+            )
+
+        try:
+            entries = [
+                os.path.join(extract_dir, name)
+                for name in os.listdir(extract_dir)
+                if os.path.isdir(os.path.join(extract_dir, name))
+            ]
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot inspect {extract_dir}: {exc}"
+            )
+        if len(entries) != 1:
+            return BuildResult.fatal(
+                f"unexpected Zig archive layout in {archive}: "
+                f"{len(entries)} top-level directories"
+            )
+
+        destination = self._zig_dir(ctx)
+        try:
+            if os.path.isdir(destination) and not os.path.islink(
+                destination
+            ):
+                shutil.rmtree(destination)
+            elif os.path.lexists(destination):
+                os.unlink(destination)
+            shutil.move(entries[0], destination)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot install Zig into {destination}: {exc}"
+            )
+
+        binary = os.path.join(destination, "zig")
+        if not os.path.isfile(binary):
+            return BuildResult.fatal(
+                f"Zig archive did not contain {binary}"
+            )
+        try:
+            os.chmod(binary, 0o755)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot make {binary} executable: {exc}"
+            )
+
         proc = run_tools.run(
-            ["zig", "version"],
-            cwd=ctx.getBuildDir(),
+            [binary, "version"],
+            cwd=tools,
             timeout=self.query_timeout,
             operation="zig version",
         )
         if proc.returncode != 0:
             return BuildResult.fatal(
-                run_tools.error_detail(proc, "zig version", program="zig")
+                run_tools.error_detail(
+                    proc, "zig version", program=binary
+                )
             )
-        actual_zig = proc.stdout.strip()
-        if actual_zig != expected_zig:
+        actual = proc.stdout.strip()
+        if actual != version:
             return BuildResult.fatal(
-                f"expected Zig {expected_zig}, got {actual_zig!r}; "
-                "install the pinned Zig release"
+                f"expected Zig {version}, got {actual!r}"
             )
+
+        log.info("Zig %s -> %s", version, binary)
         return BuildResult.success()
 
     def _install_toolchains(self, ctx) -> BuildResult:
@@ -490,30 +685,88 @@ class HonkBuilder(Package):
             return BuildResult.fatal(f"cannot read {pins_path}: {exc}")
 
         version = pins.get("BPF_LINKER_VERSION", "")
+        checksum = pins.get("BPF_LINKER_SHA256", "")
         if not version:
             return BuildResult.fatal(
                 f"{pins_path} does not pin BPF_LINKER_VERSION"
             )
+        if not checksum:
+            return BuildResult.fatal(
+                f"{pins_path} does not pin BPF_LINKER_SHA256"
+            )
+
+        try:
+            host = self._host_bpf_linker_asset()
+        except ValueError as exc:
+            return BuildResult.fatal(str(exc))
+
+        tag = version if version.startswith("v") else f"v{version}"
+        asset = f"bpf-linker-{host}.tar.zst"
+        url = (
+            "https://github.com/aya-rs/bpf-linker/releases/download/"
+            f"{tag}/{asset}"
+        )
+
+        tools = self._tools_root(ctx)
+        bin_dir = self._bpf_linker_bin(ctx)
+        archive = os.path.join(tools, asset)
+        tar_path = os.path.join(tools, "bpf-linker.tar")
+        try:
+            os.makedirs(bin_dir, exist_ok=True)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot create bpf-linker directory {bin_dir}: {exc}"
+            )
+
+        # The upstream pins contain the checksum for the x86_64 Linux
+        # release used by CI.  Other host assets (Linux aarch64, macOS) are
+        # downloaded from the same pinned tag but have no pinned hash here.
+        expected_hash = (
+            checksum if host == "x86_64-unknown-linux-musl" else ""
+        )
+        if not expected_hash:
+            log.warning(
+                "no pinned bpf-linker checksum for %s; downloading %s "
+                "without hash verification",
+                host,
+                asset,
+            )
+
+        result = download_file(url, archive, sha256=expected_hash)
+        if result.result != BUILD_SUCCESS:
+            return result
 
         result = self._run_command(
-            "cargo install bpf-linker",
-            [
-                "cargo",
-                "install",
-                "bpf-linker",
-                "--version",
-                version,
-            ],
-            cwd=root,
+            "zstd decompress bpf-linker",
+            ["zstd", "-d", "-f", archive, "-o", tar_path],
+            cwd=tools,
+            timeout=self.query_timeout,
         )
         if result.result != BUILD_SUCCESS:
             return result
 
-        if shutil.which("bpf-linker") is None:
+        result = self._run_command(
+            "extract bpf-linker",
+            ["tar", "-xf", tar_path, "-C", bin_dir],
+            cwd=tools,
+            timeout=self.query_timeout,
+        )
+        if result.result != BUILD_SUCCESS:
+            return result
+
+        binary = os.path.join(bin_dir, "bpf-linker")
+        if not os.path.isfile(binary):
             return BuildResult.fatal(
-                "bpf-linker was installed but is not on PATH; add the "
-                "Cargo bin directory (usually ~/.cargo/bin) to PATH"
+                f"bpf-linker archive did not contain {binary}"
             )
+        try:
+            os.chmod(binary, 0o755)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot make {binary} executable: {exc}"
+            )
+
+        log.info("bpf-linker %s -> %s", version, binary)
         return BuildResult.success()
 
     def _build_ebpf(self, ctx) -> BuildResult:
@@ -522,6 +775,8 @@ class HonkBuilder(Package):
             [
                 "cargo",
                 "build",
+                "-j",
+                str(self.jobs),
                 "--locked",
                 "--release",
                 "-Zbuild-std=core",
@@ -529,7 +784,7 @@ class HonkBuilder(Package):
                 "bpfel-unknown-none",
             ],
             cwd=ctx.getBuildDir(),
-            env=self._clean_rust_env(),
+            env=self._cargo_env(ctx),
         )
 
     def _check_btf(self, ctx) -> BuildResult:
@@ -575,9 +830,11 @@ class HonkBuilder(Package):
                 f"missing Zig bindgen helper: {zig_bindgen}"
             )
 
+        env = self._cargo_env(ctx)
         proc = run_tools.run(
             [zig_bindgen, self._zig_target],
             cwd=root,
+            env=env,
             timeout=self.query_timeout,
             operation=f"{zig_bindgen} {self._zig_target}",
         )
@@ -588,7 +845,6 @@ class HonkBuilder(Package):
                 )
             )
 
-        env = self._clean_rust_env()
         target_key = self._rust_target.replace("-", "_")
         target_upper = target_key.upper()
         zigcc = os.path.join(root, "ci", "zigcc")
@@ -611,6 +867,8 @@ class HonkBuilder(Package):
             [
                 "cargo",
                 "build",
+                "-j",
+                str(self.jobs),
                 "--locked",
                 "--release",
                 "-p",
@@ -696,7 +954,7 @@ class HonkBuilder(Package):
 
     def _replace_makefile(self, ctx) -> BuildResult:
         repo_root = os.path.dirname(os.path.abspath(__file__))
-        template = os.path.join(repo_root, "honk", "Makefile")
+        template = os.path.join(repo_root, "Makefile")
         dest = os.path.join(
             self._openwrt_honk_root(ctx), "honk", "Makefile"
         )
