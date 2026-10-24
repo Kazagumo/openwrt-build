@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -14,6 +15,8 @@ from lib.tools.run import (
     failure_reason,
     run,
 )
+
+log = logging.getLogger("openwrt-build")
 
 # git errors which mean "this ref does not exist", not "the network failed".
 _MISSING_REF_MARKERS = (
@@ -85,6 +88,27 @@ def _is_full_sha(ref: str) -> bool:
     return len(ref) == 40 and all(c in "0123456789abcdefABCDEF" for c in ref)
 
 
+def _is_empty_dir(path: str) -> bool:
+    if not os.path.isdir(path) or os.path.islink(path):
+        return False
+    try:
+        return not os.listdir(path)
+    except OSError:
+        return False
+
+
+def _remove_destination(path: str) -> Optional[str]:
+    """Delete a stale destination, returning an error message on failure."""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+    except OSError as exc:
+        return f"cannot remove {path}: {exc}"
+    return None
+
+
 def _clone_atomic(url: str, dest: str, ref: str) -> BuildResult:
     partial = dest + ".partial"
     if os.path.lexists(partial):
@@ -136,7 +160,9 @@ def fetch_repo(url: str, dest: str, ref: str = "") -> BuildResult:
 
     The destination is created atomically (``dest.partial`` then rename) so a
     failed retry never reuses a half-written clone.  An existing checkout is
-    fetched and force-checked out; its origin must match ``url``.
+    fetched and force-checked out; its origin must match ``url``.  A
+    destination that is not a git repository, or that tracks another origin,
+    is removed with a warning and cloned again.
     """
     if not url:
         return BuildResult.fatal("git repository url must not be empty")
@@ -146,46 +172,49 @@ def fetch_repo(url: str, dest: str, ref: str = "") -> BuildResult:
     dest = os.path.abspath(dest)
 
     if os.path.lexists(dest):
-        if os.path.isdir(dest) and not _is_git_repo(dest):
-            try:
-                if not os.listdir(dest):
-                    os.rmdir(dest)
-                else:
-                    return BuildResult.fatal(
-                        f"{dest} exists but is not a git repository; "
-                        "remove it to let the build recreate it"
-                    )
-            except OSError as exc:
-                return BuildResult.fatal(f"cannot inspect {dest}: {exc}")
-
-        if os.path.lexists(dest):
+        if _is_git_repo(dest):
             origin = run_git("-C", dest, "remote", "get-url", "origin")
             if origin.returncode != 0:
                 return BuildResult.fatal(
                     f"{dest} has no usable origin: {git_error_detail(origin)}"
                 )
-            if _normalize_url(origin.stdout.strip()) != _normalize_url(url):
-                return BuildResult.fatal(
-                    f"{dest} tracks {origin.stdout.strip()!r}, "
-                    f"not {url!r}; remove it to change the source"
+            if _normalize_url(origin.stdout.strip()) == _normalize_url(url):
+                if ref and _is_full_sha(ref):
+                    head = head_commit(dest)
+                    if head is not None and head.lower() == ref.lower():
+                        return BuildResult.success()
+
+                fetched = _fetch_into(dest, ref)
+                if fetched.returncode != 0:
+                    return _classify(
+                        fetched, f"git fetch {url} @ {ref or 'HEAD'}"
+                    )
+
+                checked_out = _checkout_fetched(dest)
+                if checked_out.returncode != 0:
+                    return BuildResult.unrecoverable(
+                        f"checkout {ref or 'FETCH_HEAD'!r} in {dest} failed: "
+                        f"{git_error_detail(checked_out)}"
+                    )
+                return BuildResult.success()
+
+            log.warning(
+                "%s tracks %r, not %r; removing it to change the source",
+                dest,
+                origin.stdout.strip(),
+                url,
+            )
+        else:
+            if not _is_empty_dir(dest):
+                log.warning(
+                    "%s exists but is not a git repository; "
+                    "removing it to let the build recreate it",
+                    dest,
                 )
 
-            if ref and _is_full_sha(ref):
-                head = head_commit(dest)
-                if head is not None and head.lower() == ref.lower():
-                    return BuildResult.success()
-
-            fetched = _fetch_into(dest, ref)
-            if fetched.returncode != 0:
-                return _classify(fetched, f"git fetch {url} @ {ref or 'HEAD'}")
-
-            checked_out = _checkout_fetched(dest)
-            if checked_out.returncode != 0:
-                return BuildResult.unrecoverable(
-                    f"checkout {ref or 'FETCH_HEAD'!r} in {dest} failed: "
-                    f"{git_error_detail(checked_out)}"
-                )
-            return BuildResult.success()
+        failure = _remove_destination(dest)
+        if failure:
+            return BuildResult.fatal(failure)
 
     return _clone_atomic(url, dest, ref)
 

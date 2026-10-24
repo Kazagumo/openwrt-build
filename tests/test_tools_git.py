@@ -64,23 +64,53 @@ class GitFetchTests(unittest.TestCase):
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
         self.assertEqual(head_commit(dest), self.revs["second"])
 
-    def test_non_repo_destination_is_fatal(self):
+    def test_non_repo_destination_is_replaced(self):
         dest = self._dest()
         os.makedirs(dest)
         with open(os.path.join(dest, "keep.txt"), "w", encoding="utf-8") as handle:
             handle.write("x")
-        result = fetch_repo(self.repo, dest)
-        self.assertEqual(result.result, BUILD_FATAL)
-        self.assertIn("not a git repository", result.fail_msg)
+        with self.assertLogs("openwrt-build", level="WARNING") as logs:
+            result = fetch_repo(self.repo, dest)
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        self.assertIn("not a git repository", "\n".join(logs.output))
+        self.assertFalse(os.path.exists(os.path.join(dest, "keep.txt")))
+        self.assertEqual(head_commit(dest), self.revs["second"])
 
-    def test_origin_mismatch_is_fatal(self):
+    def test_file_destination_is_replaced(self):
+        dest = self._dest()
+        with open(dest, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        with self.assertLogs("openwrt-build", level="WARNING"):
+            result = fetch_repo(self.repo, dest)
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        self.assertEqual(head_commit(dest), self.revs["second"])
+
+    def test_removal_failure_is_fatal(self):
+        dest = self._dest()
+        os.makedirs(dest)
+        with open(os.path.join(dest, "keep.txt"), "w", encoding="utf-8"):
+            pass
+        with mock.patch(
+            "lib.tools.git.shutil.rmtree", side_effect=OSError("denied")
+        ):
+            with self.assertLogs("openwrt-build", level="WARNING"):
+                result = fetch_repo(self.repo, dest)
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("cannot remove", result.fail_msg)
+
+    def test_origin_mismatch_is_replaced(self):
         other = os.path.join(self.tmp, "other")
         make_repo(other)
         dest = self._dest()
         self.assertEqual(fetch_repo(self.repo, dest).result, BUILD_SUCCESS)
-        result = fetch_repo(other, dest)
-        self.assertEqual(result.result, BUILD_FATAL)
-        self.assertIn("tracks", result.fail_msg)
+        with self.assertLogs("openwrt-build", level="WARNING") as logs:
+            result = fetch_repo(other, dest)
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        self.assertIn("tracks", "\n".join(logs.output))
+        self.assertEqual(head_commit(dest), head_commit(other))
+        self.assertEqual(
+            git(dest, "remote", "get-url", "origin").stdout.strip(), other
+        )
 
     def test_missing_git_is_fatal(self):
         dest = self._dest("fresh")

@@ -610,7 +610,7 @@ class OpenWrt(Package):
 **`lib/tools/git.py`**
 
 - `run_git` / `git_error_detail` 基于 `run.py`。
-- `fetch_repo(url, dest, ref) -> BuildResult`：origin 校验、空目录清理、`.partial` 原子落位；网络失败 `RECOVERABLE`，ref 不存在 `UNRECOVERABLE`，缺 git `FATAL`。
+- `fetch_repo(url, dest, ref) -> BuildResult`：origin 校验、空目录清理、非 git 目标或 origin 不匹配时默认删除并保留警告提示、`.partial` 原子落位；网络失败 `RECOVERABLE`，ref 不存在 `UNRECOVERABLE`，缺 git `FATAL`。
 - `is_tracked(repo_root, relative_path) -> bool`。
 - `head_commit(repo_dir) -> str | None`。
 - `current_branch(repo_dir) -> str | None`：`rev-parse --abbrev-ref HEAD`，detached 返回 `None`。
@@ -928,3 +928,4 @@ grep -q 'Source-Makefile: package/feeds/openwrt_local/dropbear/Makefile' \
 | 2026-10-24 | 接手方 | 按反馈：所有外部命令执行、超时/缺失程序处理、错误文案与 PATH 查找统一到 `lib/tools/run.py`（`run`、`failure_reason`、`error_detail`、`find_program`、`missing_result`）；git/download/make 不再直接调用 `subprocess` |
 | 2026-10-24 | 接手方 | 新增 `lib/arguments.py` 的单方法 `ArgumentValidator`（类型原型作为参数，配合 `optional`/`non_empty`/`choices`/`pattern`/`item`/`unique`/`directory`），替换 `build`、`package`、`openwrt` 模块中重复的参数检查 |
 | 2026-10-24 | 接手方 | feeds 支持 `branch=`：写出 `url;branch`；update 前切换已有 checkout 并设置 upstream，update 后校验分支；新增 `git.switch_branch`/`current_branch` |
+| 2026-10-24 | 接手方 | 按反馈：`fetch_repo` 遇到非 git 目标或 origin 不匹配时默认删除旧目录并用警告保留原提示，不再 `FATAL`；空目录仍静默清理 |
