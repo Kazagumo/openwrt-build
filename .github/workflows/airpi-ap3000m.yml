@@ -1,0 +1,122 @@
+name: Build Airpi AP3000M
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: airpi-ap3000m-build
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Clone Airpi support files
+        run: |
+          rm -rf support-files
+          git clone --depth=1 \
+            https://github.com/Kazagumo/airpi-ap3000m-25.12.git \
+            support-files
+          git -C support-files rev-parse HEAD
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils \
+            bison build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar file flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged \
+            help2man intltool lib32gcc-s1 libc6-dev-i386 libclang-dev \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev libz-dev libbpf-dev lld llvm \
+            lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch \
+            pkg-config pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig tar texinfo uglifyjs \
+            unzip upx-ucl vim wget xmlto xxd zlib1g-dev zstd
+          sudo apt-get clean
+
+      - name: Install rustup
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal
+          fi
+          if [ -f "$HOME/.cargo/env" ]; then
+            # shellcheck disable=SC1091
+            source "$HOME/.cargo/env"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup --version
+          cargo --version
+
+      - name: Build firmware
+        run: python3 airpi_ap3000m.py
+
+      - name: Collect release files
+        if: success()
+        run: |
+          mkdir -p release_files
+          find -L bin -type f \( \
+            -name '*.bin' -o \
+            -name '*.img' -o \
+            -name '*.itb' -o \
+            -name '*.manifest' -o \
+            -name '*.buildinfo' -o \
+            -name '*.json' -o \
+            -name 'sha256sums' \
+          \) -exec cp -f {} release_files/ \;
+          test -n "$(find release_files -type f -print -quit)"
+          ls -lah release_files
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: airpi-ap3000m-firmware
+          path: release_files/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Generate release tag
+        if: success()
+        id: release_tag
+        run: |
+          echo "tag=build-$(date -u +'%Y.%m.%d-%H%M')-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          name: Airpi AP3000M ImmortalWrt 25.12 ${{ steps.release_tag.outputs.tag }}
+          files: release_files/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          draft: false
+          prerelease: false
