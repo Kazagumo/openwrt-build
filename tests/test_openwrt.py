@@ -1,6 +1,7 @@
 import io
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -22,11 +23,14 @@ from lib.openwrt import (
     validate_packages,
 )
 from lib.package import PackageSourceCode
+from lib.tools import make as make_tools
 
 from tests.helpers import write_packageinfo
 
 
-def make_openwrt(packages, feeds=(), config=None, extraConfig=""):
+def make_openwrt(
+    packages, feeds=(), config=None, extraConfig="", output=""
+):
     src = PackageSourceCode().fetchFromGithub(
         owner="openwrt", repo="openwrt", dest="openwrt", rev="deadbeef"
     )
@@ -37,6 +41,7 @@ def make_openwrt(packages, feeds=(), config=None, extraConfig=""):
         profile="Generic",
         config=config,
         extraConfig=extraConfig,
+        output=output,
         feeds=feeds,
         packages=packages,
     )
@@ -73,10 +78,6 @@ class OpenWrtDeclarationTests(unittest.TestCase):
             ["准备源码", "更新/安装Feeds", "配置", "编译"],
         )
         config_target = firmware.getBuildTarget("配置")
-        self.assertEqual(
-            config_target.target_steps[:2],
-            ["准备源码", "更新/安装Feeds"],
-        )
         for name in (
             "生成配置",
             "make defconfig",
@@ -84,9 +85,19 @@ class OpenWrtDeclarationTests(unittest.TestCase):
             "生成配置Diff",
         ):
             self.assertIn(name, config_target.target_steps)
+        compile_target = firmware.getBuildTarget("编译")
         self.assertEqual(
-            firmware.getBuildTarget("编译").target_steps,
-            ["配置"],
+            compile_target.target_steps[:5],
+            [
+                "准备源码",
+                "更新/安装Feeds",
+                "配置",
+                "下载源码包",
+                "编译固件",
+            ],
+        )
+        self.assertIsInstance(
+            compile_target.target_steps[5], ConditionalSteps
         )
         self.assertEqual(
             firmware.default_buildtarget().target_name,
@@ -112,11 +123,13 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         )
         self.assertTrue(lines[1].startswith("build dir: "))
         self.assertIn("target 编译", lines)
-        self.assertIn("└─ target 配置", lines)
-        self.assertIn("   ├─ target 准备源码", lines)
-        self.assertIn("   ├─ target 更新/安装Feeds", lines)
-        self.assertIn("   │  ├─ 获取源码", lines)
-        self.assertIn("   │  └─ 校验目标", lines)
+        self.assertIn("├─ target 配置", lines)
+        self.assertIn("├─ target 准备源码", lines)
+        self.assertIn("├─ target 更新/安装Feeds", lines)
+        self.assertIn("│  ├─ 获取源码", lines)
+        self.assertIn("│  └─ 校验目标", lines)
+        self.assertIn("├─ 下载源码包", lines)
+        self.assertIn("└─ 编译固件", lines)
         self.assertIn("cwd:", text)
         self.assertIn("would prepare package hello", text)
         self.assertNotIn("(build_dir=", text)
@@ -130,12 +143,12 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         output = io.StringIO()
         with redirect_stdout(output):
             code = execute(
-                firmware, BuildCtx(self.tmp, dry_run=True), "配置"
+                firmware, BuildCtx(self.tmp, dry_run=True), "更新/安装Feeds"
             )
         self.assertEqual(code, BUILD_SUCCESS)
         lines = output.getvalue().splitlines()
         self.assertIn(
-            "├─ target 更新/安装Feeds  (no enabled steps)", lines
+            "target 更新/安装Feeds  (no enabled steps)", lines
         )
 
     def test_source_target_skips_empty_conditions(self):
@@ -279,11 +292,15 @@ class OpenWrtDeclarationTests(unittest.TestCase):
             step.description
             for step in firmware.getSteps(["编译"])
         ]
-        self.assertEqual(config, compile_steps)
+        config_start = compile_steps.index("generate .config")
         self.assertEqual(
+            compile_steps[config_start : config_start + len(config)],
             config,
-            [step.description for step in firmware.getActions()],
         )
+        self.assertIn(
+            f"make download -j {firmware.jobs}", compile_steps
+        )
+        self.assertIn(f"make -j {firmware.jobs}", compile_steps)
 
 
         firmware = make_openwrt([])
@@ -429,6 +446,85 @@ class OpenWrtDeclarationTests(unittest.TestCase):
                 os.path.join("local-feeds", "override")
             )
         )
+
+    def test_make_commands_use_all_cores_and_forward_stdout(self):
+        firmware = make_openwrt([])
+        ctx = BuildCtx(self.tmp)
+        proc = subprocess.CompletedProcess(["make"], 0, "", "")
+        with mock.patch.object(
+            make_tools, "run_make", return_value=proc
+        ) as run_make:
+            download = firmware.getSteps(["下载源码包"])[0]
+            compile_step = firmware.getSteps(["编译固件"])[0]
+            self.assertEqual(
+                download(ctx).result, BUILD_SUCCESS
+            )
+            self.assertEqual(
+                compile_step(ctx).result, BUILD_SUCCESS
+            )
+
+        root = os.path.join(self.tmp, "src", "openwrt")
+        self.assertEqual(
+            run_make.call_args_list[0].args,
+            (root, "download", "-j", str(firmware.jobs)),
+        )
+        self.assertEqual(
+            run_make.call_args_list[1].args,
+            (root, "-j", str(firmware.jobs)),
+        )
+        for call in run_make.call_args_list:
+            self.assertTrue(call.kwargs["forward_stdout"])
+            self.assertFalse(call.kwargs["silent"])
+            self.assertIsNone(call.kwargs["timeout"])
+
+    def test_output_symlink_points_to_openwrt_bin(self):
+        root = os.path.join(self.tmp, "src", "openwrt")
+        bin_dir = os.path.join(root, "bin")
+        os.makedirs(bin_dir)
+        output = os.path.join(self.tmp, "artifacts")
+        firmware = make_openwrt([], output=output)
+
+        step = firmware.getSteps(["链接输出"])[0]
+        result = step(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        link = os.path.join(output, "bin")
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), bin_dir)
+
+    def test_output_directory_is_not_overwritten(self):
+        root = os.path.join(self.tmp, "src", "openwrt")
+        os.makedirs(os.path.join(root, "bin"))
+        output = os.path.join(self.tmp, "artifacts")
+        os.makedirs(os.path.join(output, "bin"))
+        firmware = make_openwrt([], output=output)
+
+        step = firmware.getSteps(["链接输出"])[0]
+        result = step(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("existing directory", result.fail_msg)
+
+    def test_package_output_is_inherited(self):
+        output = os.path.join(self.tmp, "artifacts")
+        firmware = make_openwrt(
+            [OpenWrtPackage("hello", output=output)]
+        )
+        self.assertEqual(firmware.output, output)
+
+    def test_conflicting_outputs_are_rejected(self):
+        first = os.path.join(self.tmp, "first")
+        second = os.path.join(self.tmp, "second")
+        with self.assertRaises(ValueError):
+            make_openwrt(
+                [
+                    OpenWrtPackage("hello", output=first),
+                    OpenWrtPackage("world", output=second),
+                ]
+            )
+        with self.assertRaises(ValueError):
+            make_openwrt(
+                [OpenWrtPackage("hello", output=first)],
+                output=second,
+            )
 
     def _action(self, firmware, description: str):
         for step in firmware.getActions():

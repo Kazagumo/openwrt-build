@@ -37,6 +37,7 @@ def _validate_openwrt_package_args(
     path: Optional[str],
     override: bool,
     config: str,
+    output: str,
 ) -> tuple[str, Optional[PackageSourceCode], Optional[str]]:
     """Validate ``OpenWrtPackage`` arguments and normalize the source.
 
@@ -46,6 +47,7 @@ def _validate_openwrt_package_args(
     validator = ArgumentValidator()
     validator.validate(override, "override", bool)
     validator.validate(config, "config", str, error=TypeError)
+    validator.validate(output, "output", str, error=TypeError)
 
     provided = sum(value is not None for value in (src, path, feed))
     if provided > 1:
@@ -127,7 +129,10 @@ class OpenWrtPackage(Package):
         path: Optional[str] = None,
         override: bool = False,
         config: str = "",
+        output: str = "",
     ) -> None:
+        if isinstance(output, str):
+            output = output.strip()
         name, src, feed = _validate_openwrt_package_args(
             name,
             src,
@@ -135,6 +140,7 @@ class OpenWrtPackage(Package):
             path=path,
             override=override,
             config=config,
+            output=output,
         )
         super().__init__(name, src)
 
@@ -142,6 +148,7 @@ class OpenWrtPackage(Package):
         self.path = path
         self.override = override
         self.config = config
+        self.output = output
 
     @property
     def kind(self) -> str:

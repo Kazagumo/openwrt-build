@@ -63,6 +63,30 @@ class RunMakeTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], 42)
         self.assertEqual(run.call_args.kwargs["env"], env)
 
+    def test_non_silent_forward_stdout_and_no_timeout(self):
+        proc = subprocess.CompletedProcess(["make"], 0, "", "")
+        with mock.patch.object(
+            make_module, "find_make", return_value="/fake/make"
+        ), mock.patch.object(
+            run_module.subprocess, "run", return_value=proc
+        ) as run:
+            run_make(
+                "/openwrt",
+                "download",
+                "-j",
+                "8",
+                timeout=None,
+                silent=False,
+                forward_stdout=True,
+            )
+        self.assertEqual(
+            run.call_args.args[0],
+            ["/fake/make", "download", "-j", "8"],
+        )
+        self.assertIsNone(run.call_args.kwargs["timeout"])
+        self.assertIsNone(run.call_args.kwargs["stdout"])
+        self.assertNotIn("capture_output", run.call_args.kwargs)
+
     def test_default_timeout(self):
         proc = subprocess.CompletedProcess(["make"], 0, "", "")
         with mock.patch.object(

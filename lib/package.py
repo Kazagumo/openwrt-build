@@ -11,6 +11,7 @@ from lib.arguments import ArgumentValidator
 from lib.build import (
     BUILD_SUCCESS,
     BuildCtx,
+    BuildPlanError,
     BuildResult,
     BuildPlanStep,
     BuildPlanTarget,
@@ -382,12 +383,16 @@ class Package:
         return self.buildtarget[-1]
 
     def getBuildPlan(
-        self, names: list[str]
-    ) -> list[BuildPlanTarget | BuildPlanStep]:
+        self, names: list[str], *, collect_errors: bool = False
+    ) -> list[BuildPlanTarget | BuildPlanStep | BuildPlanError]:
         """Resolve names into a target/step tree without executing anything.
 
         Conditional groups are evaluated here, so the returned tree is exactly
         the plan that ``getSteps`` flattens for execution.
+
+        ``collect_errors`` is used by dry-run: a failing step factory or
+        condition becomes a :class:`BuildPlanError` entry so the executor can
+        render it and continue with the rest of the plan.
         """
         validator = ArgumentValidator()
         names = validator.validate(names, "steps", list, item=str)
@@ -400,7 +405,17 @@ class Package:
 
         def expand(
             name: str, stack: tuple[str, ...]
-        ) -> list[BuildPlanTarget | BuildPlanStep]:
+        ) -> list[BuildPlanTarget | BuildPlanStep | BuildPlanError]:
+            try:
+                return expand_inner(name, stack)
+            except Exception as exc:  # noqa: BLE001 - dry-run diagnostics
+                if not collect_errors:
+                    raise
+                return [BuildPlanError(name, str(exc))]
+
+        def expand_inner(
+            name: str, stack: tuple[str, ...]
+        ) -> list[BuildPlanTarget | BuildPlanStep | BuildPlanError]:
             validator.validate(
                 name, "step or target name", str, non_empty=True
             )
@@ -421,12 +436,26 @@ class Package:
                     f"available: {', '.join(available)}"
                 )
 
-            entries: list[BuildPlanTarget | BuildPlanStep] = []
+            entries: list[
+                BuildPlanTarget | BuildPlanStep | BuildPlanError
+            ] = []
             for entry in target.target_steps:
                 if isinstance(entry, str):
                     entries.extend(expand(entry, (*stack, name)))
                 elif isinstance(entry, ConditionalSteps):
-                    if entry.is_enabled():
+                    try:
+                        enabled = entry.is_enabled()
+                    except Exception as exc:  # noqa: BLE001
+                        if not collect_errors:
+                            raise
+                        entries.append(
+                            BuildPlanError(
+                                "condition " + ", ".join(entry.steps),
+                                str(exc),
+                            )
+                        )
+                        continue
+                    if enabled:
                         for child in entry.steps:
                             entries.extend(expand(child, (*stack, name)))
                 else:  # pragma: no cover - BuildTarget validates this
@@ -435,10 +464,22 @@ class Package:
                     )
             return [BuildPlanTarget(name, entries)]
 
-        plan: list[BuildPlanTarget | BuildPlanStep] = []
+        plan: list[
+            BuildPlanTarget | BuildPlanStep | BuildPlanError
+        ] = []
         for name in names:
             plan.extend(expand(name, ()))
         return plan
+
+    def getDryRunPlan(
+        self, names: list[str]
+    ) -> list[BuildPlanTarget | BuildPlanStep | BuildPlanError]:
+        """Build a plan for dry-run, keeping expansion errors as entries."""
+        try:
+            return self.getBuildPlan(names, collect_errors=True)
+        except Exception as exc:  # noqa: BLE001 - never abort dry-run
+            name = names[0] if names else "plan"
+            return [BuildPlanError(str(name), str(exc))]
 
     def getSteps(self, names: list[str]) -> list[Step]:
         """Expand step names and target names into executable steps."""

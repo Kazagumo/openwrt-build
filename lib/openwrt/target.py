@@ -16,6 +16,8 @@ from lib.build import (
     build_step,
 )
 from lib.package import Package, PackageSourceCode
+from lib.tools import make as make_tools
+from lib.tools import run as run_tools
 from lib.tools.copy import remove_path
 from lib.tools.git import is_tracked
 
@@ -48,6 +50,7 @@ class OpenWrt(Package):
         profile: str = "",
         config: Optional[PackageSourceCode] = None,
         extraConfig: str = "",
+        output: str = "",
         feeds: Iterable = (),
         packages: Iterable = (),
     ) -> None:
@@ -76,6 +79,9 @@ class OpenWrt(Package):
         extraConfig = validator.validate(
             extraConfig, "extraConfig", str, error=TypeError
         )
+        output = validator.validate(
+            output, "output", str, error=TypeError
+        ).strip()
 
         super().__init__("openwrt", src)
 
@@ -97,6 +103,9 @@ class OpenWrt(Package):
             item=str,
             unique=True,
         )
+
+        self.output = self._resolve_output(output)
+        self.jobs = os.cpu_count() or 1
 
         declared_feeds = {feed.name for feed in self.feeds}
         if declared_feeds:
@@ -171,11 +180,40 @@ class OpenWrt(Package):
             ),
             BuildTarget(
                 target_name="编译",
-                target_steps=["准备源码","更新/安装Feeds","配置"]
-                ),
+                target_steps=[
+                    "准备源码",
+                    "更新/安装Feeds",
+                    "配置",
+                    "下载源码包",
+                    "编译固件",
+                    ConditionalSteps(
+                        when=self.has_output,
+                        steps=["链接输出"],
+                    ),
+                ],
+            ),
         ]
 
         self._validate_buildtargets()
+
+    def _resolve_output(self, output: str) -> str:
+        package_outputs = {
+            pkg.output for pkg in self.packages if pkg.output
+        }
+        if output:
+            conflicting = package_outputs - {output}
+            if conflicting:
+                raise ValueError(
+                    "OpenWrt output conflicts with package output: "
+                    + ", ".join(sorted(conflicting))
+                )
+            return output
+        if len(package_outputs) > 1:
+            raise ValueError(
+                "multiple packages declare different outputs: "
+                + ", ".join(sorted(package_outputs))
+            )
+        return next(iter(package_outputs), "")
 
     @staticmethod
     def _flatten(packages: Iterable) -> tuple[OpenWrtPackage, ...]:
@@ -274,6 +312,9 @@ class OpenWrt(Package):
 
     def has_extra_config(self) -> bool:
         return bool(self.extraConfig.strip())
+
+    def has_output(self) -> bool:
+        return bool(self.output)
 
     def needs_feeds(self) -> bool:
         return (
@@ -420,6 +461,27 @@ class OpenWrt(Package):
 
         return [Step("generate config diff", diff)]
 
+    @build_step("下载源码包")
+    def _download_steps(self) -> list[Step]:
+        return [
+            Step(
+                f"make download -j {self.jobs}",
+                self._make_download,
+            )
+        ]
+
+    @build_step("编译固件")
+    def _compile_steps(self) -> list[Step]:
+        return [
+            Step(f"make -j {self.jobs}", self._make_firmware)
+        ]
+
+    @build_step("链接输出")
+    def _link_output_steps(self) -> list[Step]:
+        if not self.has_output():
+            return []
+        return [Step("link openwrt/bin to output", self._link_output)]
+
     @build_step("暂存覆盖包")
     def _local_override_steps(self) -> list[Step]:
         return [
@@ -536,6 +598,83 @@ class OpenWrt(Package):
             scope=scope,
             children=tuple(pkg.getActions()),
         )
+
+    def _run_make_step(
+        self, ctx: BuildCtx, label: str, *args: str
+    ) -> BuildResult:
+        root = self._root(ctx, self.src)
+        proc = make_tools.run_make(
+            root,
+            *args,
+            timeout=None,
+            silent=False,
+            forward_stdout=True,
+        )
+        if proc.returncode != 0:
+            return BuildResult.fatal(
+                run_tools.error_detail(proc, label, program="make")
+            )
+        return BuildResult.success()
+
+    def _make_download(self, ctx: BuildCtx) -> BuildResult:
+        return self._run_make_step(
+            ctx,
+            f"make download -j {self.jobs}",
+            "download",
+            "-j",
+            str(self.jobs),
+        )
+
+    def _make_firmware(self, ctx: BuildCtx) -> BuildResult:
+        return self._run_make_step(
+            ctx,
+            f"make -j {self.jobs}",
+            "-j",
+            str(self.jobs),
+        )
+
+    def _link_output(self, ctx: BuildCtx) -> BuildResult:
+        if not self.has_output():
+            return BuildResult.success()
+
+        root = self._root(ctx, self.src)
+        bin_dir = os.path.join(root, "bin")
+        if not os.path.isdir(bin_dir):
+            return BuildResult.fatal(
+                f"OpenWrt bin directory does not exist: {bin_dir}"
+            )
+
+        output_root = os.path.abspath(
+            os.path.expanduser(self.output)
+        )
+        try:
+            os.makedirs(output_root, exist_ok=True)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot create output directory {output_root}: {exc}"
+            )
+
+        link_path = os.path.join(output_root, "bin")
+        if os.path.lexists(link_path):
+            if os.path.isdir(link_path) and not os.path.islink(link_path):
+                return BuildResult.fatal(
+                    f"output bin path is an existing directory: {link_path}"
+                )
+            try:
+                os.unlink(link_path)
+            except OSError as exc:
+                return BuildResult.fatal(
+                    f"cannot replace output symlink {link_path}: {exc}"
+                )
+
+        try:
+            os.symlink(bin_dir, link_path, target_is_directory=True)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot link {link_path} to {bin_dir}: {exc}"
+            )
+        log.info("OpenWrt bin -> %s", link_path)
+        return BuildResult.success()
 
     def _local_override_step(self, pkg: OpenWrtPackage) -> Step:
         def scope(ctx: BuildCtx) -> str:

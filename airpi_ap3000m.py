@@ -68,6 +68,7 @@ firmware = OpenWrt(
     target = "mediatek",
     subtarget = "filogic",
     profile = "Airpi AP3000M",
+    output = "./",
     config = PackageSourceCode().fetchUrl(
         url = "https://raw.githubusercontent.com/chasey-dev/immortalwrt-mt798x-rebase/refs/heads/25.12/defconfig/mt7981-ax3000.config"
     ),

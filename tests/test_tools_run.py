@@ -37,6 +37,18 @@ class RunTests(unittest.TestCase):
             env={"PATH": "/bin"},
         )
 
+    def test_forward_stdout_inherits_terminal(self):
+        proc = subprocess.CompletedProcess(["make"], 0, None, "")
+        with mock.patch.object(
+            run_module.subprocess, "run", return_value=proc
+        ) as run_mock:
+            result = run(["make", "-j", "8"], forward_stdout=True)
+        self.assertIs(result, proc)
+        kwargs = run_mock.call_args.kwargs
+        self.assertIsNone(kwargs["stdout"])
+        self.assertEqual(kwargs["stderr"], subprocess.PIPE)
+        self.assertNotIn("capture_output", kwargs)
+
     def test_oserror_becomes_127(self):
         with mock.patch.object(
             run_module.subprocess,

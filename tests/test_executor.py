@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from lib.build import (
     BUILD_FAIL_RECOVERABLE,
@@ -15,8 +16,24 @@ from lib.build import (
     BuildResult,
     BuildTarget,
     Step,
+    build_step,
 )
 from lib.executor import callBuildTarget, execute, execute_steps, main
+from lib.package import Package
+
+
+class PartialFailurePackage(Package):
+    def __init__(self):
+        super().__init__("partial")
+        self.buildtarget = [BuildTarget("全部", ["坏", "好"])]
+
+    @build_step("坏")
+    def _bad(self):
+        raise RuntimeError("boom")
+
+    @build_step("好")
+    def _good(self):
+        return [Step("good", lambda ctx: BuildResult.success())]
 
 
 class DummyBuildable:
@@ -154,6 +171,24 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertFalse(os.path.exists(self.workspace))
         self.assertIn("would scoped", output.getvalue())
+
+    def test_dry_run_marks_failing_step_and_continues(self):
+        package = PartialFailurePackage()
+        output = io.StringIO()
+        errors = io.StringIO()
+        with mock.patch(
+            "lib.executor._color_enabled", return_value=True
+        ), redirect_stdout(output), redirect_stderr(errors):
+            code = execute(
+                package, BuildCtx(self.workspace, dry_run=True)
+            )
+        self.assertEqual(code, BUILD_SUCCESS)
+        text = output.getvalue()
+        self.assertIn("error:", text)
+        self.assertIn("坏", text)
+        self.assertIn("good", text)
+        self.assertIn("\x1b[1;31m", text)
+        self.assertNotIn("failed:", errors.getvalue())
 
     def test_execute_returns_result_code(self):
         buildable = DummyBuildable([Step("ok", lambda ctx: BuildResult.success())])

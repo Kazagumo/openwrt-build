@@ -204,13 +204,35 @@ class BuildPlanStep:
         return f"BuildPlanStep({self.step_name!r}, {len(self.steps)} steps)"
 
 
+class BuildPlanError:
+    """A step that could not be expanded during a dry-run.
+
+    The executor renders this entry in red and continues with the remaining
+    steps instead of aborting the whole plan.
+    """
+
+    def __init__(self, step_name: str, message: str) -> None:
+        self.step_name = step_name
+        self.message = message
+
+    def iter_steps(self) -> Iterator[Step]:
+        return iter(())
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"BuildPlanError({self.step_name!r}, {self.message!r})"
+        )
+
+
 class BuildPlanTarget:
     """A resolved target node with ordered child steps and target nodes."""
 
     def __init__(
         self,
         target_name: str,
-        entries: list["BuildPlanStep | BuildPlanTarget"],
+        entries: list[
+            "BuildPlanStep | BuildPlanTarget | BuildPlanError"
+        ],
     ) -> None:
         self.target_name = target_name
         self.entries = tuple(entries)

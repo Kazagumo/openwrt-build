@@ -25,23 +25,33 @@ def run(
     timeout: Optional[int] = None,
     env: Optional[dict[str, str]] = None,
     operation: str = "",
+    forward_stdout: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``args`` without a shell, capturing output instead of raising.
 
     A missing executable is reported as return code 127 and a timeout as 124,
     so callers only have to inspect ``returncode``.  ``operation`` names the
     command in timeout messages and defaults to the command line.
+
+    With ``forward_stdout=True`` the child inherits the terminal's stdout
+    instead of having it captured; stderr is still captured for failure
+    reporting.
     """
     command = list(args)
+    output_options: dict[str, object]
+    if forward_stdout:
+        output_options = {"stdout": None, "stderr": subprocess.PIPE}
+    else:
+        output_options = {"capture_output": True}
     try:
         return subprocess.run(
             command,
             cwd=cwd,
-            capture_output=True,
             text=True,
             check=False,
             timeout=timeout,
             env=env,
+            **output_options,
         )
     except OSError as exc:
         return subprocess.CompletedProcess(

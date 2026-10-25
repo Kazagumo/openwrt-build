@@ -46,8 +46,9 @@ class Feed:
 
     ``type="src-git"`` (default) declares a remote git feed; a commit may be
     supplied to pin it, or a branch may be selected.  ``type="src-link"``
-    imports an existing local directory as a feed (no commit/branch), which is
-    useful for out-of-tree feeds.
+    imports a local directory as a feed (no commit/branch), which is useful for
+    out-of-tree feeds.  The directory is validated when ``feeds.conf`` is
+    written, so an earlier build step may create it first.
     """
 
     def __init__(
@@ -75,10 +76,13 @@ class Feed:
                 raise ValueError("commit is not supported for src-link feeds")
             if branch:
                 raise ValueError("branch is not supported for src-link feeds")
+            # The directory may be produced by an earlier build step (for
+            # example a separately prepared local feed).  Existence is checked
+            # when feeds.conf is written, not at declaration time.
             path = validator.validate(
-                url, "feed path", str, directory=True
+                url, "feed path", str, non_empty=True
             )
-            self.url = path
+            self.url = os.path.abspath(path)
             self.commit = ""
             self.branch = ""
             self.type = type
@@ -388,6 +392,13 @@ class Feeds:
 
     def write_conf(self, local_feed_dir: Optional[str] = None) -> BuildResult:
         """Write feeds.conf from declarations, preserving defaults if none."""
+        for feed in self.declared:
+            if feed.is_local and not os.path.isdir(feed.url):
+                return BuildResult.fatal(
+                    f"local feed {feed.name!r} path does not exist: "
+                    f"{feed.url}"
+                )
+
         lines: list[str] = []
         if self.declared:
             lines.extend(feed.conf_line() for feed in self.declared)

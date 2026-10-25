@@ -14,6 +14,7 @@ from lib.build import (
     BUILD_FATAL,
     BUILD_SUCCESS,
     BuildCtx,
+    BuildPlanError,
     BuildPlanStep,
     BuildPlanTarget,
     BuildResult,
@@ -90,7 +91,9 @@ def _dry_run_steps(
 
 
 def _dry_run_plan(
-    entries: Iterable[BuildPlanTarget | BuildPlanStep],
+    entries: Iterable[
+        BuildPlanTarget | BuildPlanStep | BuildPlanError
+    ],
     ctx: BuildCtx,
     prefix: str = "",
     *,
@@ -107,6 +110,14 @@ def _dry_run_plan(
             branch = "└─ " if last else "├─ "
             line_prefix = prefix + branch
             child_prefix = prefix + ("   " if last else "│  ")
+
+        if isinstance(entry, BuildPlanError):
+            print(
+                f"{line_prefix}{_paint('error:', '1;31', color)} "
+                f"{_paint(entry.step_name, '1;31', color)}: "
+                f"{entry.message}"
+            )
+            continue
 
         if isinstance(entry, BuildPlanTarget):
             suffix = ""
@@ -199,7 +210,10 @@ def execute(buildable, ctx: BuildCtx, target_name: Optional[str] = None) -> int:
     """Execute one build target and return the process exit code."""
     try:
         target = _select_build_target(buildable, target_name)
-        plan = buildable.getBuildPlan([target.target_name])
+        if ctx.dry_run and hasattr(buildable, "getDryRunPlan"):
+            plan = buildable.getDryRunPlan([target.target_name])
+        else:
+            plan = buildable.getBuildPlan([target.target_name])
         steps = [step for entry in plan for step in entry.iter_steps()]
     except (TypeError, ValueError) as exc:
         print(f"failed: {exc}", file=sys.stderr)

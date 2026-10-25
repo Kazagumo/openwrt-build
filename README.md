@@ -1,10 +1,10 @@
 # openwrt-build
 
 Declarative Python framework that prepares an OpenWrt source tree, custom
-feeds, packages and a configuration for a firmware build. This phase covers
-source/feed preparation, archive extraction, package validation, `.config`
-generation, `make defconfig`, config validation and diff. It does not run
-`make -j`, build images or compile the firmware yet.
+feeds, packages and a configuration, then downloads sources and compiles the
+firmware. It covers source/feed preparation, archive extraction, package
+validation, `.config` generation, `make defconfig`, config validation/diff,
+`make download -j`, `make -j`, and optional artifact linking.
 
 ## Requirements
 
@@ -38,7 +38,10 @@ named steps (declared with `@build_step("名称")`) and previously declared
 targets:
 
 ```python
-BuildTarget("编译", ["配置"]),
+BuildTarget(
+    "编译",
+    ["准备源码", "更新/安装Feeds", "配置", "下载源码包", "编译固件"],
+),
 ```
 
 OpenWrt currently declares:
@@ -47,8 +50,8 @@ OpenWrt currently declares:
 | --- | --- |
 | `准备源码` | 获取源码、校验目标、config 源、override 包暂存 |
 | `更新/安装Feeds` | feeds 写入/更新/安装、本地包、包索引与校验 |
-| `配置` | `准备源码` + `更新/安装Feeds` + seed 重命名、配置生成、`make defconfig`、校验、diff |
-| `编译` | `配置`（目前没有额外编译步骤） |
+| `配置` | seed 重命名、配置生成、`make defconfig`、校验、diff |
+| `编译` | `准备源码` + `更新/安装Feeds` + `配置` + `make download -j` + `make -j` + 可选 `bin` 输出链接 |
 
 - The default target is the last declared one (`编译`).
 - `--target/-t` selects a target explicitly.
@@ -64,30 +67,66 @@ ConditionalSteps(
   The condition is evaluated once when the target is expanded; false skips the
   whole group. `getSteps(["准备源码"])` expands a target, while directly naming
   a single step bypasses target-level conditions.
-- `--target 准备源码` only touches the source tree; `--target 配置` runs source
-  plus feeds.
+- `--target 准备源码` only touches the source tree; `--target 编译` runs the
+  complete source → feeds → config → download → compile chain.
 - `--dry-run` resolves the plan through `getBuildPlan()` and prints the target
   hierarchy, not a flat step list:
 
 ```text
-dry-run: target 编译 (4 targets, 10 steps)
+dry-run: target 编译 (4 targets, 20 steps)
 build dir: .build/src
 target 编译
-└─ target 配置
-   ├─ target 准备源码
-   │  ├─ 获取源码
-   │  │  └─ would git fetch ...
-   │  └─ 校验目标
-   │     └─ would verify target x86/64
-   └─ target 更新/安装Feeds
-      ├─ 写入Feeds配置
-      │  └─ would write feeds.conf
-      ...
+├─ target 准备源码
+│  ├─ 获取源码
+│  │  └─ would git fetch ...
+│  └─ 校验目标
+│     └─ would verify target x86/64
+├─ target 更新/安装Feeds
+│  ├─ 写入Feeds配置
+│  │  └─ would write feeds.conf
+│  ...
+├─ target 配置
+│  ├─ 生成配置
+│  ...
+├─ 下载源码包
+│  └─ would make download -j <N>
+└─ 编译固件
+   └─ would make -j <N>
 ```
 
   Tree connectors show target/step nesting, `build_dir` is printed once, and
   `cwd:` only appears when a step changes directory. Colors are used only on a
-  TTY (and honor `NO_COLOR`).
+  TTY (and honor `NO_COLOR`). If a step cannot be expanded, dry-run prints a
+  red `error:` entry and continues with the remaining steps instead of
+  aborting.
+
+## Build output
+
+After `make -j` succeeds, the `bin` directory of the OpenWrt build tree can be
+linked into a stable output directory:
+
+```python
+firmware = OpenWrt(
+    ...,
+    output="./dist",
+)
+```
+
+or on a package declaration:
+
+```python
+OpenWrtPackage("luci-app-honk", feed="honk", output="./dist")
+```
+
+`output` is the parent directory; the link is created as `<output>/bin`:
+
+```text
+./dist/bin -> .build/src/openwrt/bin
+```
+
+`OpenWrt(output=...)` takes precedence; conflicting package outputs are
+rejected. An existing directory at `<output>/bin` is not replaced; remove it
+manually or choose another path.
 
 Everything is written under `.build/`:
 

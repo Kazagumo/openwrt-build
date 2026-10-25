@@ -29,26 +29,38 @@ def find_make() -> Optional[str]:
 def run_make(
     cwd: str,
     *args: str,
-    timeout: int = MAKE_TIMEOUT,
+    timeout: Optional[int] = MAKE_TIMEOUT,
     env: Optional[dict[str, str]] = None,
+    silent: bool = True,
+    forward_stdout: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Run ``make -s <args>`` in ``cwd``, preferring GNU make.
+    """Run ``make`` in ``cwd``, preferring GNU make.
+
+    ``silent`` keeps the historical ``make -s`` invocation; full build steps
+    pass ``silent=False`` so make's normal command trace is not suppressed.
+    ``forward_stdout`` lets the child write to the terminal while stderr is
+    still captured for failure reporting.
 
     A missing make binary is reported as exit status 127, just like an
     ``OSError`` from :func:`lib.tools.run.run`, so callers have one failure
     path.
     """
-    command = ["make", "-s", *args]
+    command = ["make"]
+    if silent:
+        command.append("-s")
+    command.extend(args)
     make = find_make()
     if make is None:
         return missing_result(command, "GNU make is not available")
     command[0] = make
+    operation = ("make -s " if silent else "make ") + " ".join(args)
     return run(
         command,
         cwd=cwd,
         timeout=timeout,
-        operation="make -s " + " ".join(args),
+        operation=operation,
         env=env,
+        forward_stdout=forward_stdout,
     )
 
 

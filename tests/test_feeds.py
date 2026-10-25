@@ -76,8 +76,9 @@ class FeedTests(unittest.TestCase):
         )
 
     def test_local_feed_validation(self):
-        with self.assertRaises(ValueError):
-            Feed.local("myfeed", os.path.join(tempfile.mkdtemp(), "missing"))
+        missing = os.path.join(tempfile.mkdtemp(), "missing")
+        feed = Feed.local("myfeed", missing)
+        self.assertEqual(feed.url, os.path.abspath(missing))
         with self.assertRaises(ValueError):
             Feed.local("openwrt_local", tempfile.mkdtemp())
         with self.assertRaises(ValueError):
@@ -279,6 +280,20 @@ class FeedsConfigTests(unittest.TestCase):
             content = handle.read()
         self.assertIn(f"src-link myfeed {local_feed}", content)
         self.assertEqual(feeds.configured_feeds()["myfeed"], local_feed)
+
+    def test_missing_local_feed_fails_when_writing_conf(self):
+        missing = os.path.join(self.tmp, "missing-feed")
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(Feed.local("myfeed", missing),),
+        )
+        result = feeds.write_conf()
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("path does not exist", result.fail_msg)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.root, "feeds.conf"))
+        )
 
     def test_existing_default_is_preserved(self):
         with open(
