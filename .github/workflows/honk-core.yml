@@ -10,9 +10,6 @@ on:
           - aarch64
           - x86_64
         default: aarch64
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
