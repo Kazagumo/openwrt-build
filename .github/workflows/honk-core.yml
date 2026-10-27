@@ -1,0 +1,98 @@
+name: Build honk-core
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "honk-core target architecture"
+        type: choice
+        options:
+          - aarch64
+          - x86_64
+        default: aarch64
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: honk-core-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      HONK_ARCH: ${{ inputs.arch || 'aarch64' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            binutils build-essential ca-certificates clang cmake curl file \
+            git libbpf-dev libclang-dev libelf-dev libsqlite3-dev libssl-dev \
+            lld llvm pkg-config pkgconf protobuf-compiler python3 tar \
+            xz-utils zlib1g-dev zstd
+          sudo apt-get clean
+
+      - name: Install rustup
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal
+          fi
+          if [ -f "$HOME/.cargo/env" ]; then
+            # shellcheck disable=SC1091
+            source "$HOME/.cargo/env"
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup --version
+          cargo --version
+
+      - name: Build honk-core
+        run: python3 build-honk.py
+
+      - name: Collect honk-core
+        env:
+          ARCH: ${{ inputs.arch || 'aarch64' }}
+        run: |
+          src=".build/src/openwrt-honk/honk/files/honk-core"
+          test -f "$src"
+          file "$src"
+          mkdir -p artifact
+          cp -f "$src" artifact/honk-core
+          chmod 0755 artifact/honk-core
+          {
+            echo "### honk-core (${ARCH})"
+            echo '```'
+            file "$src"
+            sha256sum "$src"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload honk-core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: honk-core-${{ inputs.arch || 'aarch64' }}
+          path: artifact/honk-core
+          if-no-files-found: error
+          retention-days: 14
