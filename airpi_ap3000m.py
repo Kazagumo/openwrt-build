@@ -10,29 +10,6 @@ import sys
 from lib.executor import callBuildTarget
 from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
 from lib.package import PackageSourceCode
-from honk.honk import HonkBuilder
-
-# build honk seperately hence it requires external rust/bpf toolchain.
-honk = HonkBuilder(
-    src=PackageSourceCode()
-        .fetchFromGithub (
-            owner="kenzok8",
-            repo="openwrt-honk",
-            dest="openwrt-honk"
-        )
-        .fetchFromGithub (
-            owner="daeuniverse",
-            repo="honk",
-            dest="honk-src"
-        ),
-    openwrt_honk_dir = "openwrt-honk",
-    honk_src_dir = "honk-src",
-    output = "./",
-    arch="aarch64"
-)
-
-callBuildTarget(honk)
-
 
 kernel_config = """
 # language
@@ -94,14 +71,15 @@ firmware = OpenWrt(
             url = "https://github.com/openwrt/telephony.git",
             branch="openwrt-25.12",
         ),
+        Feed(
+            name = "daeuniverse",
+            url = "https://github.com/daeuniverse/openwrt-packages.git",
+            branch = "main",
+        ),
         Feed.local(
             name = "vendor",
             path = "./support-files/vendor"
         ),
-        Feed.local(
-            name = "honk",
-            path = "./openwrt-honk"
-        )
     ),
     packages=(
         # manually import packages
@@ -160,7 +138,7 @@ firmware = OpenWrt(
         "mtk-smp",
         # honk proxy package
         OpenWrtPackage.from_feed(
-            feed = "honk",
+            feed = "daeuniverse",
             packages = [
                 "luci-app-honk"
             ]
