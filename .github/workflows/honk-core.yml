@@ -58,6 +58,15 @@ jobs:
       - name: Build honk-core
         run: python3 build-honk.py
 
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: honk-core-build-logs
+          path: .build/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Collect honk-core
         env:
           ARCH: aarch64

@@ -160,6 +160,12 @@ class HonkBuilderTests(unittest.TestCase):
                 bindgen,
             )
             self.assertIn(os.path.join(toolchain, "bin"), env["PATH"])
+            self.assertEqual(env["STAGING_DIR"], sysroot)
+            self.assertTrue(
+                env["STAGING_DIR_HOST"].endswith(
+                    os.path.join("staging_dir", "host")
+                )
+            )
 
             cmake_file = env.get("CMAKE_TOOLCHAIN_FILE", "")
             self.assertTrue(os.path.isfile(cmake_file), cmake_file)
@@ -178,6 +184,24 @@ class HonkBuilderTests(unittest.TestCase):
             self.assertNotIn("CMAKE_SYSROOT", toolchain_cmake)
             self.assertIn("set(HAVE_STD_REGEX ON", toolchain_cmake)
             self.assertIn("set(HAVE_STEADY_CLOCK ON", toolchain_cmake)
+
+    def test_failing_command_writes_build_log(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_builder()
+            ctx = BuildCtx(workspace)
+            log_path = os.path.join(workspace, "logs", "honk-core.log")
+            result = builder._run_command(
+                "failing command",
+                ["sh", "-c", "echo boom >&2; exit 1"],
+                cwd=workspace,
+                log_path=log_path,
+                max_output=200,
+            )
+            self.assertEqual(result.result, BUILD_FATAL)
+            self.assertIn(log_path, result.fail_msg)
+            self.assertTrue(os.path.isfile(log_path))
+            with open(log_path, encoding="utf-8") as handle:
+                self.assertIn("boom", handle.read())
 
     def test_unwind_library_is_provided(self):
         with tempfile.TemporaryDirectory() as workspace:
@@ -225,8 +249,17 @@ class HonkBuilderTests(unittest.TestCase):
             builder = make_sdk(workspace, sysroot=False)
             ctx = BuildCtx(workspace)
             self.assertEqual(builder._sdk_sysroot(ctx), "")
-            bindgen = builder._sdk_env(ctx)["BINDGEN_EXTRA_CLANG_ARGS"]
+            env = builder._sdk_env(ctx)
+            bindgen = env["BINDGEN_EXTRA_CLANG_ARGS"]
             self.assertNotIn("--sysroot", bindgen)
+            # Never leave STAGING_DIR unset: the SDK's gcc specs would then
+            # expand to the host's /usr/include and /usr/lib.
+            self.assertEqual(
+                env["STAGING_DIR"],
+                os.path.join(
+                    builder._sdk_root(ctx), HonkBuilder.SDK_SYSROOT_DIR
+                ),
+            )
 
 
 if __name__ == "__main__":

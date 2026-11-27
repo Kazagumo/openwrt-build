@@ -86,6 +86,7 @@ class HonkBuilder(Package):
     # suffix carries gcc and libc versions.
     SDK_TOOLCHAIN_GLOB = "staging_dir/toolchain-aarch64_cortex-a53_*"
     SDK_SYSROOT_GLOB = "staging_dir/target-aarch64_cortex-a53_*"
+    SDK_SYSROOT_DIR = "staging_dir/target-aarch64_cortex-a53_musl"
 
     # OpenWrt/honk-core architecture mapping.  Only aarch64 is built: the
     # Airpi AP3000M firmware is the consumer, and each extra architecture
@@ -269,6 +270,8 @@ class HonkBuilder(Package):
         cwd: str,
         env: Optional[dict[str, str]] = None,
         timeout: Optional[int] = None,
+        max_output: Optional[int] = None,
+        log_path: Optional[str] = None,
     ) -> BuildResult:
         if timeout is None:
             timeout = self.build_timeout
@@ -280,10 +283,37 @@ class HonkBuilder(Package):
             operation=description,
         )
         if proc.returncode != 0:
-            return BuildResult.fatal(
-                run_tools.error_detail(proc, description, program=args[0])
+            detail = run_tools.error_detail(
+                proc,
+                description,
+                program=args[0],
+                max_output=(
+                    max_output
+                    if max_output is not None
+                    else run_tools.DEFAULT_MAX_OUTPUT
+                ),
             )
+            if log_path:
+                detail += self._write_build_log(
+                    log_path, args, proc
+                )
+            return BuildResult.fatal(detail)
         return BuildResult.success()
+
+    @staticmethod
+    def _write_build_log(
+        log_path: str, args: list[str], proc
+    ) -> str:
+        """Persist a failing command's full output; return a note for it."""
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "w", encoding="utf-8") as handle:
+                handle.write(f"$ {' '.join(args)}\n")
+                handle.write(proc.stdout or "")
+                handle.write(proc.stderr or "")
+        except OSError as exc:
+            return f" (cannot write build log: {exc})"
+        return f" (full output: {log_path})"
 
     @property
     def _target(self) -> dict[str, str]:
@@ -700,9 +730,23 @@ class HonkBuilder(Package):
         target_key = self._rust_target.replace("-", "_")
         target_upper = target_key.upper()
 
+        # The SDK's gcc specs inject
+        # ``-idirafter %:getenv(STAGING_DIR /usr/include)`` and
+        # ``-L %:getenv(STAGING_DIR /usr/lib)``.  With the variable unset gcc
+        # warns and expands it to nothing, which corrupts the next argument
+        # (e.g. the compile of BoringSSL's bcm.cc fails).
+        sdk_root = self._sdk_root(ctx)
+        staging_target = sysroot or os.path.join(
+            sdk_root, self.SDK_SYSROOT_DIR
+        )
+
         env = self._cargo_env(ctx)
         env.update(
             {
+                "STAGING_DIR": staging_target,
+                "STAGING_DIR_HOST": os.path.join(
+                    sdk_root, "staging_dir", "host"
+                ),
                 f"CC_{target_key}": gcc,
                 f"CXX_{target_key}": gxx,
                 f"AR_{target_key}": ar,
@@ -896,6 +940,10 @@ class HonkBuilder(Package):
             ],
             cwd=ctx.getBuildDir(),
             env=self._cargo_env(ctx),
+            max_output=6000,
+            log_path=os.path.join(
+                ctx.getWorkspace(), "logs", "honk-ebpf-build.log"
+            ),
         )
 
     def _check_btf(self, ctx) -> BuildResult:
@@ -1028,6 +1076,10 @@ class HonkBuilder(Package):
             ],
             cwd=ctx.getBuildDir(),
             env=env,
+            max_output=6000,
+            log_path=os.path.join(
+                ctx.getWorkspace(), "logs", "honk-core-build.log"
+            ),
         )
 
     def _check_binary_arch(self, ctx) -> BuildResult:
