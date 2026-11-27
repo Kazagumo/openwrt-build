@@ -3,29 +3,27 @@
 
 Standalone entry point for ``.github/workflows/honk-core.yml``.  It fetches
 ``kenzok8/openwrt-honk`` and ``daeuniverse/honk``, builds the eBPF object and
-``honk-core``, then installs the binary into the prepared openwrt-honk tree.
-No OpenWrt firmware is built and no GitHub Release is created.
+``honk-core`` with the pinned OpenWrt SDK toolchain, then installs the binary
+into the prepared openwrt-honk tree.  No OpenWrt firmware is built, no GitHub
+Release is created, and no container runtime is required.
 
-Set ``HONK_ARCH`` to choose the target architecture (``aarch64`` by default,
-``x86_64`` is also supported).  The finished binary is left at::
+The target architecture is fixed to aarch64 (the Airpi AP3000M firmware), which
+is also the architecture the pinned SDK provides.  The finished binary is left
+at::
 
     .build/src/openwrt-honk/honk/files/honk-core
 """
 
 from __future__ import annotations
 
-import os
-import sys
-
 from honk.honk import HonkBuilder
 from lib.executor import callBuildTarget
 from lib.package import PackageSourceCode
 
-DEFAULT_ARCH = "aarch64"
+ARCH = "aarch64"
 
 
 def main() -> int:
-
     honk = HonkBuilder(
         src=PackageSourceCode()
         .fetchFromGithub(
@@ -41,7 +39,7 @@ def main() -> int:
         openwrt_honk_dir="openwrt-honk",
         honk_src_dir="honk-src",
         output=None,
-        arch="aarch64",
+        arch=ARCH,
     )
     return callBuildTarget(honk)
 

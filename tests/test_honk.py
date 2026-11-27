@@ -1,5 +1,4 @@
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,143 +7,167 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from lib.build import BuildCtx
-from honk.honk import HonkBuilder, honk as default_honk  # noqa: F401
+from lib.build import BUILD_FATAL, BuildCtx
+from honk.honk import HonkBuilder
 
 
-ZIG_VERBOSE = """
-clang version 20.0.0
-Target: aarch64-linux-musl
-Thread model: posix
-InstalledDir: /opt/zig
- "/opt/zig/zig" -cc1 -triple aarch64-linux-musl -D _DEBUG -D NDEBUG \
--isystem /opt/zig/lib/libc/musl/include \
--isystem /opt/zig/lib/libc/musl/arch/aarch64 -x c /dev/null
-"""
+TOOLCHAIN_NAME = "toolchain-aarch64_cortex-a53_gcc-14.3.0_musl"
+TOOLCHAIN_PREFIX = "aarch64-openwrt-linux-musl"
+
+
+def make_builder(**kwargs) -> HonkBuilder:
+    settings = dict(
+        arch="aarch64",
+        openwrt_honk_dir="openwrt-honk",
+        honk_src_dir="honk-src",
+        output=None,
+    )
+    settings.update(kwargs)
+    return HonkBuilder(**settings)
+
+
+def make_sdk(
+    workspace: str,
+    *,
+    tools=("gcc", "g++", "ar", "ranlib"),
+    sysroot: bool = True,
+) -> HonkBuilder:
+    """Create a fake SDK tree under ``<workspace>/tools``."""
+    builder = make_builder()
+    ctx = BuildCtx(workspace)
+    sdk_root = builder._sdk_root(ctx)
+    toolchain = os.path.join(sdk_root, "staging_dir", TOOLCHAIN_NAME)
+    bin_dir = os.path.join(toolchain, "bin")
+    os.makedirs(bin_dir)
+    for name in tools:
+        path = os.path.join(bin_dir, f"{TOOLCHAIN_PREFIX}-{name}")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(path, 0o755)
+    for directory in ("include", "usr/include"):
+        os.makedirs(os.path.join(toolchain, directory))
+    if sysroot:
+        target = os.path.join(
+            sdk_root, "staging_dir", "target-aarch64_cortex-a53_musl"
+        )
+        os.makedirs(os.path.join(target, "usr", "include"))
+    return builder
 
 
 class HonkBuilderTests(unittest.TestCase):
-    def test_upstream_commit_is_not_pinned(self):
-        self.assertFalse(hasattr(sys.modules["honk.honk"], "HONK_REV"))
-
-    def test_zig_version_fallback_default(self):
-        self.assertEqual(HonkBuilder.ZIG_VERSION, "0.14.1")
-
-    def test_plan_generates_zig_wrappers(self):
-        builder = HonkBuilder(
-            arch="aarch64",
-            openwrt_honk_dir="openwrt-honk",
-            honk_src_dir="honk-src",
+    def test_only_aarch64_is_supported(self):
+        self.assertEqual(
+            sorted(HonkBuilder.ARCH_TARGETS), ["aarch64"]
         )
+        with self.assertRaises(ValueError):
+            make_builder(arch="x86_64")
+
+    def test_sdk_pin_is_consistent(self):
+        self.assertTrue(
+            HonkBuilder.SDK_URL.endswith(HonkBuilder.SDK_ARCHIVE)
+        )
+        self.assertIn(HonkBuilder.SDK_VERSION, HonkBuilder.SDK_URL)
+        self.assertIn(HonkBuilder.SDK_TARGET, HonkBuilder.SDK_URL)
+        self.assertTrue(HonkBuilder.SDK_URL.startswith("https://"))
+        self.assertEqual(len(HonkBuilder.SDK_SHA256), 64)
+        int(HonkBuilder.SDK_SHA256, 16)
+        self.assertEqual(
+            HonkBuilder.SDK_ARCHIVE.rsplit(".", 1)[-1], "zst"
+        )
+
+    def test_plan_installs_sdk_not_zig(self):
+        builder = make_builder()
         plan = builder.getBuildPlan(["更新openwrt-honk"])
         descriptions = [
             step.description
             for entry in plan
             for step in entry.iter_steps()
         ]
-        self.assertIn("write zigcc/zigcxx wrappers", descriptions)
+        self.assertIn("download and extract OpenWrt SDK", descriptions)
         self.assertIn("cargo build honk-core", descriptions)
-        self.assertIn("download pinned Zig", descriptions)
+        self.assertFalse(
+            [text for text in descriptions if "Zig" in text or "zig" in text]
+        )
 
-    def test_parse_zig_cc_verbose(self):
-        args = HonkBuilder._parse_zig_cc_verbose(ZIG_VERBOSE)
-        self.assertIn("--target=aarch64-linux-musl", args)
-        self.assertIn("-isystem /opt/zig/lib/libc/musl/include", args)
-        self.assertIn("-isystem /opt/zig/lib/libc/musl/arch/aarch64", args)
-        self.assertIn("-DNDEBUG", args)
-        self.assertNotIn("_DEBUG", args)
-
-    def test_parse_plain_output_has_no_flags(self):
-        self.assertEqual(HonkBuilder._parse_zig_cc_verbose("no flags"), "")
-
-    def test_write_zig_wrappers(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ctx = BuildCtx(tmpdir)
-            builder = HonkBuilder(
-                arch="aarch64",
-                openwrt_honk_dir="openwrt-honk",
-                honk_src_dir="honk-src",
-                output=None,
+    def test_toolchain_is_discovered(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_sdk(workspace)
+            ctx = BuildCtx(workspace)
+            self.assertEqual(
+                os.path.basename(builder._sdk_toolchain_dir(ctx)),
+                TOOLCHAIN_NAME,
             )
-            result = builder._write_zig_wrappers(ctx)
+            result = builder._check_sdk_tools(
+                builder._sdk_toolchain_dir(ctx)
+            )
             self.assertEqual(result.result, 0, result.fail_msg)
 
-            bin_dir = builder._wrapper_bin_dir(ctx)
-            expected = {
-                "zigcc": 'exec zig cc -target "$ZIGCC_TARGET"',
-                "zigcxx": 'exec zig c++ -target "$ZIGCC_TARGET"',
-            }
-            for name, invocation in expected.items():
-                path = os.path.join(bin_dir, name)
-                self.assertTrue(os.path.isfile(path), path)
-                self.assertTrue(os.access(path, os.X_OK), path)
-                with open(path, encoding="utf-8") as handle:
-                    content = handle.read()
-                self.assertIn(invocation, content)
-                self.assertIn("ZIGCC_TARGET", content)
-                checked = subprocess.run(
-                    ["sh", "-n", path],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(checked.returncode, 0, checked.stderr)
+    def test_missing_gpp_is_fatal(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_sdk(workspace, tools=("gcc", "ar", "ranlib"))
+            ctx = BuildCtx(workspace)
+            result = builder._check_sdk_tools(
+                builder._sdk_toolchain_dir(ctx)
+            )
+            self.assertEqual(result.result, BUILD_FATAL)
+            self.assertIn("g++", result.fail_msg)
 
-    def test_wrapper_strips_foreign_target_flags(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ctx = BuildCtx(tmpdir)
-            builder = HonkBuilder(
-                arch="aarch64",
-                openwrt_honk_dir="openwrt-honk",
-                honk_src_dir="honk-src",
-                output=None,
+    def test_no_sdk_reports_toolchain_missing(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_builder()
+            ctx = BuildCtx(workspace)
+            self.assertEqual(builder._sdk_toolchain_dir(ctx), "")
+            with self.assertRaises(RuntimeError) as caught:
+                builder._sdk_env(ctx)
+            self.assertIn("安装工具链", str(caught.exception))
+
+    def test_sdk_env_wires_cross_toolchain(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_sdk(workspace)
+            ctx = BuildCtx(workspace)
+            env = builder._sdk_env(ctx)
+
+            toolchain = builder._sdk_toolchain_dir(ctx)
+            bin_dir = os.path.join(toolchain, "bin")
+            self.assertEqual(
+                env["CC_aarch64_unknown_linux_musl"],
+                os.path.join(bin_dir, f"{TOOLCHAIN_PREFIX}-gcc"),
             )
             self.assertEqual(
-                builder._write_zig_wrappers(ctx).result, 0
+                env["CXX_aarch64_unknown_linux_musl"],
+                os.path.join(bin_dir, f"{TOOLCHAIN_PREFIX}-g++"),
             )
-
-            # A stub zig records the arguments cmake would have passed.
-            fakebin = os.path.join(tmpdir, "fakebin")
-            os.makedirs(fakebin)
-            with open(os.path.join(fakebin, "zig"), "w") as handle:
-                handle.write('#!/bin/sh\necho "$@"\n')
-            os.chmod(os.path.join(fakebin, "zig"), 0o755)
-
-            wrapper = os.path.join(
-                builder._wrapper_bin_dir(ctx), "zigcc"
-            )
-            env = dict(os.environ)
-            env["PATH"] = os.pathsep.join(
-                [fakebin, env.get("PATH", "")]
-            )
-            env["ZIGCC_TARGET"] = "aarch64-linux-musl"
-            proc = subprocess.run(
-                [
-                    "sh",
-                    wrapper,
-                    "--target=x86_64-unknown-linux-musl",
-                    "-O2",
-                    "-target",
-                    "aarch64-unknown-linux-gnu",
-                    "-Wl,--fix-cortex-a53-843419",
-                    "-c",
-                    "foo.c",
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(
-                proc.stdout.split(),
-                [
-                    "cc",
-                    "-target",
-                    "aarch64-linux-musl",
-                    "-O2",
-                    "-c",
-                    "foo.c",
-                ],
+                env["AR_aarch64_unknown_linux_musl"],
+                os.path.join(bin_dir, f"{TOOLCHAIN_PREFIX}-ar"),
             )
+            self.assertEqual(
+                env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"],
+                os.path.join(bin_dir, f"{TOOLCHAIN_PREFIX}-gcc"),
+            )
+            rustflags = env[
+                "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"
+            ]
+            self.assertIn("+crt-static", rustflags)
+            self.assertIn("link-self-contained=no", rustflags)
+
+            bindgen = env["BINDGEN_EXTRA_CLANG_ARGS"]
+            sysroot = builder._sdk_sysroot(ctx)
+            self.assertIn(f"--sysroot={sysroot}", bindgen)
+            self.assertIn(f"-isystem {os.path.join(toolchain, 'include')}", bindgen)
+            self.assertIn(
+                f"-isystem {os.path.join(sysroot, 'usr', 'include')}",
+                bindgen,
+            )
+            self.assertIn(os.path.join(toolchain, "bin"), env["PATH"])
+
+    def test_sysroot_is_empty_without_target_staging(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_sdk(workspace, sysroot=False)
+            ctx = BuildCtx(workspace)
+            self.assertEqual(builder._sdk_sysroot(ctx), "")
+            bindgen = builder._sdk_env(ctx)["BINDGEN_EXTRA_CLANG_ARGS"]
+            self.assertNotIn("--sysroot", bindgen)
 
 
 if __name__ == "__main__":

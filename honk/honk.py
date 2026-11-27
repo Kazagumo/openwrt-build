@@ -1,41 +1,38 @@
 """Build honk-core locally and prepare kenzok8/openwrt-honk for OpenWrt.
 
 The upstream tree is always fetched at its default-branch HEAD; no commit is
-pinned here.  Cross-compilation to musl uses Zig: upstream dropped its
-``ci/zigcc``/``ci/zigcxx``/``ci/zig-bindgen-env`` helpers when it moved to
-native Alpine container builds, so this recipe generates equivalent wrappers
-and derives the bindgen target flags from ``zig cc -E -v`` itself.  No
-container is required.
+pinned here.  Cross-compilation uses the pinned OpenWrt SDK for the firmware's
+own target (mediatek/filogic: gcc 14.3.0 + musl 1.2.5), so honk-core is built
+with the same C library the device runs.  Upstream builds inside an Alpine
+container; this recipe needs neither a container runtime nor Zig.
 
 ``honk.py`` is a preparation recipe, not an OpenWrt firmware recipe:
 
 1. fetch ``kenzok8/openwrt-honk`` (first) and ``daeuniverse/honk``;
-2. download the pinned Zig and prebuilt ``bpf-linker``, and install the
-   pinned Rust toolchains;
-3. generate the zigcc/zigcxx wrappers used by cmake in boring-sys;
-4. build and verify the eBPF object and stamp its toolchain;
-5. cross-compile ``honk-core`` for ``HONK_ARCH``;
-6. copy the binary and LICENSE into ``openwrt-honk/honk/files/``;
-7. replace the fetched ``honk/Makefile`` with the local Makefile that installs
+2. download and verify the OpenWrt SDK, and install the pinned Rust
+   toolchains plus the prebuilt ``bpf-linker``;
+3. build and verify the eBPF object and stamp its toolchain;
+4. cross-compile ``honk-core`` for the target arch with the SDK toolchain;
+5. copy the binary and LICENSE into ``openwrt-honk/honk/files/``;
+6. replace the fetched ``honk/Makefile`` with the local Makefile that installs
    from ``files/`` instead of downloading a Release asset;
-8. optionally copy the prepared ``openwrt-honk`` tree into ``HONK_output``.
+7. optionally copy the prepared ``openwrt-honk`` tree into ``HONK_output``.
 
-Prerequisites (Linux build host, see upstream documentation): Rust/rustup,
-Cargo, Clang/LLVM, CMake, pkg-config, binutils/readelf, zstd, tar, a C/C++
-toolchain and network access to GitHub and crates.io.  Zig and bpf-linker are
-downloaded automatically from their pinned upstream releases.
+Prerequisites (Linux x86_64 build host): Rust/rustup, Cargo, Clang/LLVM for
+bindgen, CMake, pkg-config, binutils/readelf, zstd, tar, a host C/C++ toolchain
+and network access to GitHub, crates.io and downloads.openwrt.org.  The SDK
+and bpf-linker are downloaded and checksum-verified automatically.
 """
 
 from __future__ import annotations
 
-import json
+import glob
 import logging
 import os
 import platform
 import re
 import shutil
 import sys
-import tarfile
 from typing import Optional
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,28 +60,41 @@ class HonkBuilder(Package):
 
     # -- configuration -------------------------------------------------
     # Defaults; every value can be overridden through HonkBuilder(...).
-    # HONK_ARCH / HONK_output additionally honour the environment.
 
     HONK_FEATURES = "clash-api,ebpf,rprx,native-api,jemalloc"
 
-    # Zig is still the cross C/C++ toolchain: boring-sys builds BoringSSL,
-    # which needs a C++ compiler for the musl target (musl-tools has no
-    # musl-g++).  openwrt-honk/ci/pins.env normally pins the version; this
-    # constant only covers the case where that key disappears upstream.
-    ZIG_VERSION = "0.14.1"
+    # Cross C/C++ toolchain: the official OpenWrt SDK for the firmware's own
+    # target.  It gives us the exact gcc/musl pair the device runs, so no
+    # container and no Zig are involved.  The SDK is published per target;
+    # bumping the version means bumping all three constants together.
+    SDK_VERSION = "25.12.4"
+    SDK_TARGET = "mediatek/filogic"
+    SDK_ARCHIVE = (
+        "openwrt-sdk-25.12.4-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64"
+        ".tar.zst"
+    )
+    SDK_URL = (
+        "https://downloads.openwrt.org/releases/25.12.4/targets/"
+        "mediatek/filogic/"
+        "openwrt-sdk-25.12.4-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64"
+        ".tar.zst"
+    )
+    SDK_SHA256 = (
+        "411a2277ca10f909c30275a506aab4dc28a4f1281d7fda4f19faaa2ded6630bb"
+    )
+    # Toolchain layout inside the SDK; discovered at runtime because the
+    # suffix carries gcc and libc versions.
+    SDK_TOOLCHAIN_GLOB = "staging_dir/toolchain-aarch64_cortex-a53_*"
+    SDK_SYSROOT_GLOB = "staging_dir/target-aarch64_cortex-a53_*"
 
-    # OpenWrt/honk-core architecture mapping.  Only the architectures covered
-    # by the upstream source-build documentation are enabled here.
+    # OpenWrt/honk-core architecture mapping.  Only aarch64 is built: the
+    # Airpi AP3000M firmware is the consumer, and each extra architecture
+    # would need its own SDK download.
     ARCH_TARGETS: dict[str, dict[str, str]] = {
-        "x86_64": {
-            "rust": "x86_64-unknown-linux-musl",
-            "zig": "x86_64-linux-musl",
-            "file_marker": "x86-64",
-        },
         "aarch64": {
             "rust": "aarch64-unknown-linux-musl",
-            "zig": "aarch64-linux-musl",
             "file_marker": "ARM aarch64",
+            "sdk_prefix": "aarch64-openwrt-linux-musl",
         },
     }
 
@@ -166,8 +176,7 @@ class HonkBuilder(Package):
                 "安装工具链",
                 [
                     "检查构建环境",
-                    "安装Zig",
-                    "生成Zig包装器",
+                    "安装SDK工具链",
                     "安装Rust工具链",
                     "安装bpf-linker",
                 ],
@@ -284,10 +293,6 @@ class HonkBuilder(Package):
     def _rust_target(self) -> str:
         return self._target["rust"]
 
-    @property
-    def _zig_target(self) -> str:
-        return self._target["zig"]
-
     def _openwrt_honk_root(self, ctx) -> str:
         return os.path.join(ctx.getBuildDir(), self.openwrt_honk_dir)
 
@@ -314,18 +319,37 @@ class HonkBuilder(Package):
     def _bpf_linker_bin(self, ctx) -> str:
         return os.path.join(self._tools_root(ctx), "bin")
 
-    def _zig_dir(self, ctx) -> str:
-        return os.path.join(self._tools_root(ctx), "zig")
+    def _sdk_root(self, ctx) -> str:
+        """Directory the SDK archive was extracted into."""
+        return os.path.join(
+            self._tools_root(ctx), f"sdk-{self.SDK_VERSION}"
+        )
+
+    def _sdk_toolchain_dir(self, ctx) -> str:
+        """The SDK's aarch64 toolchain directory, or ``""`` when absent.
+
+        Discovered with a glob because the directory name carries the SDK's
+        gcc and libc versions (``toolchain-aarch64_cortex-a53_gcc-14.3.0_musl``).
+        """
+        pattern = os.path.join(self._sdk_root(ctx), self.SDK_TOOLCHAIN_GLOB)
+        candidates = sorted(glob.glob(pattern))
+        if len(candidates) != 1:
+            return ""
+        return candidates[0]
 
     def _with_tool_path(
         self, ctx, env: dict[str, str]
     ) -> dict[str, str]:
         current = env.get("PATH", "")
+        toolchain_bin = ""
+        toolchain_dir = self._sdk_toolchain_dir(ctx)
+        if toolchain_dir:
+            toolchain_bin = os.path.join(toolchain_dir, "bin")
         env["PATH"] = os.pathsep.join(
             part
             for part in (
                 self._bpf_linker_bin(ctx),
-                self._zig_dir(ctx),
+                toolchain_bin,
                 current,
             )
             if part
@@ -337,51 +361,6 @@ class HonkBuilder(Package):
         # Nested cargo invocations from build.rs inherit this value too.
         env["CARGO_BUILD_JOBS"] = str(self.jobs)
         return env
-
-    def _wrapper_bin_dir(self, ctx) -> str:
-        """Directory holding the generated zigcc/zigcxx wrappers."""
-        return self._bpf_linker_bin(ctx)
-
-    #: Generated by :meth:`_write_zig_wrappers`; ``%(compiler)s`` is ``cc`` or
-    #: ``c++``.  Upstream used to ship these as ``ci/zigcc``/``ci/zigcxx``
-    #: until it switched to native Alpine builds.
-    _ZIG_WRAPPER = """#!/bin/sh
-# Generated by honk/honk.py; do not edit.
-#
-# zig %(compiler)s wrapper for cross builds whose build systems inject
-# clang-style target flags (boring-sys sets CMAKE_*_COMPILER_TARGET).  Zig
-# rejects the Rust triple spelling (x86_64-unknown-linux-musl vs
-# x86_64-linux-musl), so every target flag is stripped and ZIGCC_TARGET
-# re-anchors the real target.  The filtered arguments are re-split on
-# newlines on purpose: cmake and compiler invocations pass them pre-split and
-# none contain spaces here.
-if [ -z "${ZIGCC_TARGET:-}" ]; then
-    echo "%(name)s: ZIGCC_TARGET is not set (e.g. x86_64-linux-musl)" >&2
-    exit 1
-fi
-
-kept=
-skip_next=0
-for arg in "$@"; do
-    if [ "$skip_next" = 1 ]; then
-        skip_next=0
-        continue
-    fi
-    case "$arg" in
-        --target=*) ;;
-        -target|--target) skip_next=1 ;;
-        # rustc passes these for aarch64; zig's linker driver rejects them
-        # (lld handles the errata workarounds itself).
-        -Wl,--fix-cortex-a53-843419|-Wl,--fix-cortex-a53-835769) ;;
-        *)
-            kept="$kept
-$arg"
-            ;;
-    esac
-done
-
-exec zig %(compiler)s -target "$ZIGCC_TARGET" $(printf '%%s' "$kept" | tail -n +2)
-"""
 
     @staticmethod
     def _host_bpf_linker_asset() -> str:
@@ -408,30 +387,6 @@ exec zig %(compiler)s -target "$ZIGCC_TARGET" $(printf '%%s' "$kept" | tail -n +
         )
 
     @staticmethod
-    def _host_zig_key() -> str:
-        """Return the ziglang.org release key for the build host."""
-        system = platform.system()
-        machine = platform.machine().lower()
-        if machine in ("x86_64", "amd64"):
-            arch = "x86_64"
-        elif machine in ("aarch64", "arm64"):
-            arch = "aarch64"
-        else:
-            raise ValueError(
-                "Zig has no prebuilt release for this host architecture: "
-                f"{platform.machine()!r}"
-            )
-
-        if system == "Linux":
-            return f"{arch}-linux"
-        if system == "Darwin":
-            return f"{arch}-macos"
-        raise ValueError(
-            "Zig prebuilt releases are supported only for Linux and "
-            f"macOS hosts, not {system!r}"
-        )
-
-    @staticmethod
     def _scope(relative: str):
         return lambda ctx: relative
 
@@ -440,13 +395,9 @@ exec zig %(compiler)s -target "$ZIGCC_TARGET" $(printf '%%s' "$kept" | tail -n +
     def _check_environment_steps(self) -> list[Step]:
         return [Step("check host build tools", self._check_host_tools)]
 
-    @build_step("安装Zig")
-    def _install_zig_steps(self) -> list[Step]:
-        return [Step("download pinned Zig", self._install_zig)]
-
-    @build_step("生成Zig包装器")
-    def _write_zig_wrappers_steps(self) -> list[Step]:
-        return [Step("write zigcc/zigcxx wrappers", self._write_zig_wrappers)]
+    @build_step("安装SDK工具链")
+    def _install_sdk_steps(self) -> list[Step]:
+        return [Step("download and extract OpenWrt SDK", self._install_sdk)]
 
     @build_step("安装Rust工具链")
     def _install_toolchains_steps(self) -> list[Step]:
@@ -531,81 +482,64 @@ exec zig %(compiler)s -target "$ZIGCC_TARGET" $(printf '%%s' "$kept" | tail -n +
                 + ", ".join(missing)
                 + "; install the packages listed in "
                 ".github/workflows/honk-core.yml. "
-                "Zig and bpf-linker are downloaded from their pinned "
-                "releases; no system Zig, cargo install, or host LLVM "
-                "build is needed."
+                "The OpenWrt SDK and bpf-linker are downloaded from their "
+                "pinned releases; no system cross toolchain, Zig, cargo "
+                "install, or host LLVM build is needed."
             )
         return BuildResult.success()
 
-    def _install_zig(self, ctx) -> BuildResult:
-        pins_path = os.path.join(
-            self._openwrt_honk_root(ctx), "ci", "pins.env"
-        )
-        try:
-            pins = self._read_env_file(pins_path)
-        except OSError as exc:
-            return BuildResult.fatal(
-                f"cannot read {pins_path}: {exc}; run 准备源码 first"
+    def _install_sdk(self, ctx) -> BuildResult:
+        """Download, verify and extract the pinned OpenWrt SDK."""
+        sdk_root = self._sdk_root(ctx)
+        existing = self._sdk_toolchain_dir(ctx)
+        if existing:
+            log.info(
+                "OpenWrt SDK %s already extracted at %s",
+                self.SDK_VERSION,
+                sdk_root,
             )
-
-        version = pins.get("ZIG_VERSION", "")
-        if not version:
-            version = self.ZIG_VERSION
-            log.warning(
-                "%s does not pin ZIG_VERSION; falling back to %s",
-                pins_path,
-                version,
-            )
-
-        try:
-            host = self._host_zig_key()
-        except ValueError as exc:
-            return BuildResult.fatal(str(exc))
+            return self._check_sdk_tools(existing)
 
         tools = self._tools_root(ctx)
         try:
             os.makedirs(tools, exist_ok=True)
         except OSError as exc:
-            return BuildResult.fatal(
-                f"cannot create tools directory {tools}: {exc}"
-            )
+            return BuildResult.fatal(f"cannot create {tools}: {exc}")
 
-        index_path = os.path.join(tools, "zig-index.json")
-        result = download_file(
-            "https://ziglang.org/download/index.json", index_path
+        archive = os.path.join(tools, self.SDK_ARCHIVE)
+        result = download_file(self.SDK_URL, archive, sha256=self.SDK_SHA256)
+        if result.result != BUILD_SUCCESS:
+            return result
+
+        tar_path = os.path.join(tools, f"sdk-{self.SDK_VERSION}.tar")
+        result = self._run_command(
+            "zstd decompress OpenWrt SDK",
+            ["zstd", "-d", "-f", archive, "-o", tar_path],
+            cwd=tools,
+            timeout=self.query_timeout,
         )
         if result.result != BUILD_SUCCESS:
             return result
 
-        try:
-            index = json.loads(self._read_text(index_path))
-            entry = index[version][host]
-            tarball = entry["tarball"]
-            checksum = entry.get("shasum", "")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            return BuildResult.fatal(
-                f"cannot resolve Zig {version} for {host} from "
-                f"{index_path}: {exc}"
-            )
-        if not checksum:
-            return BuildResult.fatal(
-                f"Zig {version} {host} has no published checksum"
-            )
-
-        archive = os.path.join(tools, f"zig-{host}-{version}.tar.xz")
-        result = download_file(tarball, archive, sha256=checksum)
-        if result.result != BUILD_SUCCESS:
-            return result
-
-        extract_dir = os.path.join(tools, ".zig-extract")
+        extract_dir = os.path.join(
+            tools, f".sdk-extract-{self.SDK_VERSION}"
+        )
         try:
             shutil.rmtree(extract_dir, ignore_errors=True)
-            with tarfile.open(archive, "r:xz") as handle:
-                handle.extractall(extract_dir)
-        except (OSError, tarfile.TarError) as exc:
+            os.makedirs(extract_dir)
+        except OSError as exc:
             return BuildResult.fatal(
-                f"cannot extract {archive}: {exc}"
+                f"cannot prepare {extract_dir}: {exc}"
             )
+
+        result = self._run_command(
+            "extract OpenWrt SDK",
+            ["tar", "-xf", tar_path, "-C", extract_dir],
+            cwd=tools,
+            timeout=self.build_timeout,
+        )
+        if result.result != BUILD_SUCCESS:
+            return result
 
         try:
             entries = [
@@ -619,150 +553,113 @@ exec zig %(compiler)s -target "$ZIGCC_TARGET" $(printf '%%s' "$kept" | tail -n +
             )
         if len(entries) != 1:
             return BuildResult.fatal(
-                f"unexpected Zig archive layout in {archive}: "
+                f"unexpected OpenWrt SDK layout in {archive}: "
                 f"{len(entries)} top-level directories"
             )
 
-        destination = self._zig_dir(ctx)
         try:
-            if os.path.isdir(destination) and not os.path.islink(
-                destination
-            ):
-                shutil.rmtree(destination)
-            elif os.path.lexists(destination):
-                os.unlink(destination)
-            shutil.move(entries[0], destination)
+            if os.path.isdir(sdk_root) and not os.path.islink(sdk_root):
+                shutil.rmtree(sdk_root)
+            elif os.path.lexists(sdk_root):
+                os.unlink(sdk_root)
+            shutil.move(entries[0], sdk_root)
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            for leftover in (archive, tar_path):
+                if os.path.lexists(leftover):
+                    os.remove(leftover)
         except OSError as exc:
             return BuildResult.fatal(
-                f"cannot install Zig into {destination}: {exc}"
+                f"cannot install OpenWrt SDK into {sdk_root}: {exc}"
             )
 
-        binary = os.path.join(destination, "zig")
-        if not os.path.isfile(binary):
+        toolchain = self._sdk_toolchain_dir(ctx)
+        if not toolchain:
             return BuildResult.fatal(
-                f"Zig archive did not contain {binary}"
-            )
-        try:
-            os.chmod(binary, 0o755)
-        except OSError as exc:
-            return BuildResult.fatal(
-                f"cannot make {binary} executable: {exc}"
+                "OpenWrt SDK has no aarch64 toolchain under "
+                f"{os.path.join(sdk_root, 'staging_dir')}"
             )
 
-        proc = run_tools.run(
-            [binary, "version"],
-            cwd=tools,
-            timeout=self.query_timeout,
-            operation="zig version",
-        )
-        if proc.returncode != 0:
-            return BuildResult.fatal(
-                run_tools.error_detail(
-                    proc, "zig version", program=binary
-                )
-            )
-        actual = proc.stdout.strip()
-        if actual != version:
-            return BuildResult.fatal(
-                f"expected Zig {version}, got {actual!r}"
-            )
+        log.info("OpenWrt SDK %s -> %s", self.SDK_VERSION, sdk_root)
+        return self._check_sdk_tools(toolchain)
 
-        log.info("Zig %s -> %s", version, binary)
+    def _check_sdk_tools(self, toolchain: str) -> BuildResult:
+        prefix = self._target["sdk_prefix"]
+        bin_dir = os.path.join(toolchain, "bin")
+        missing = [
+            f"{prefix}-{name}"
+            for name in ("gcc", "g++", "ar", "ranlib")
+            if not os.path.isfile(os.path.join(bin_dir, f"{prefix}-{name}"))
+        ]
+        if missing:
+            return BuildResult.fatal(
+                "OpenWrt SDK toolchain is incomplete: missing "
+                + ", ".join(missing)
+            )
         return BuildResult.success()
 
-    def _write_zig_wrappers(self, ctx) -> BuildResult:
-        bin_dir = self._wrapper_bin_dir(ctx)
-        try:
-            os.makedirs(bin_dir, exist_ok=True)
-        except OSError as exc:
-            return BuildResult.fatal(
-                f"cannot create wrapper directory {bin_dir}: {exc}"
-            )
+    def _sdk_sysroot(self, ctx) -> str:
+        """The SDK's target sysroot, or ``""`` when the SDK has none."""
+        pattern = os.path.join(self._sdk_root(ctx), self.SDK_SYSROOT_GLOB)
+        candidates = sorted(glob.glob(pattern))
+        return candidates[0] if len(candidates) == 1 else ""
 
-        for name, compiler in (("zigcc", "cc"), ("zigcxx", "c++")):
-            path = os.path.join(bin_dir, name)
-            content = self._ZIG_WRAPPER % {
-                "name": name,
-                "compiler": compiler,
-            }
-            try:
-                with open(path, "w", encoding="utf-8") as handle:
-                    handle.write(content)
-                os.chmod(path, 0o755)
-            except OSError as exc:
-                return BuildResult.fatal(
-                    f"cannot write {path}: {exc}"
-                )
+    def _sdk_env(self, ctx) -> dict[str, str]:
+        """Cross-build environment for the OpenWrt SDK toolchain.
 
-        log.info("zigcc/zigcxx -> %s", bin_dir)
-        return BuildResult.success()
-
-    def _bindgen_extra_clang_args(self, ctx) -> str:
-        """Return ``BINDGEN_EXTRA_CLANG_ARGS`` for the zig musl target.
-
-        boring-sys generates its bindings at build time; without the target's
-        headers bindgen either picks up the host glibc or fails outright.  The
-        flags are parsed from ``zig cc -E -v`` so they always match the
-        installed Zig release.  Raises ``RuntimeError`` on failure.
+        The SDK ships gcc/g++ for ``aarch64-openwrt-linux-musl``; wiring them
+        into ``cc``/``cmake``/rustc keeps BoringSSL, jemalloc and SQLite on the
+        same libc (musl 1.2.5) as the firmware.  ``link-self-contained=no``
+        stops rustc from linking its own bundled musl on top of the SDK's.
         """
-        zig = os.path.join(self._zig_dir(ctx), "zig")
-        proc = run_tools.run(
-            [
-                zig,
-                "cc",
-                "-target",
-                self._zig_target,
-                "-E",
-                "-x",
-                "c",
-                "/dev/null",
-                "-v",
-            ],
-            cwd=ctx.getWorkspace(),
-            env=self._cargo_env(ctx),
-            timeout=self.query_timeout,
-            operation=f"zig cc -E -v ({self._zig_target})",
-        )
-        if proc.returncode != 0:
+        toolchain = self._sdk_toolchain_dir(ctx)
+        if not toolchain:
             raise RuntimeError(
-                run_tools.error_detail(
-                    proc, "zig cc -E -v", program=zig
-                )
+                "OpenWrt SDK toolchain is missing; "
+                "run the 安装工具链 target first"
             )
 
-        output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        return self._parse_zig_cc_verbose(output)
+        prefix = self._target["sdk_prefix"]
+        bin_dir = os.path.join(toolchain, "bin")
 
-    @staticmethod
-    def _parse_zig_cc_verbose(output: str) -> str:
-        """Turn ``zig cc -E -v`` output into bindgen clang arguments."""
-        tokens = output.split()
-        target = ""
-        includes: list[str] = []
-        defines: list[str] = []
-        index = 0
-        while index < len(tokens):
-            token = tokens[index]
-            if token in ("-triple", "-isystem", "-D") and index + 1 < len(tokens):
-                value = tokens[index + 1]
-                if token == "-triple":
-                    target = value
-                elif token == "-isystem":
-                    includes.append(value)
-                elif value != "_DEBUG":
-                    defines.append(value)
-                index += 2
-                continue
-            index += 1
+        def tool(name: str) -> str:
+            path = os.path.join(bin_dir, f"{prefix}-{name}")
+            if not os.path.isfile(path):
+                raise RuntimeError(
+                    f"OpenWrt SDK toolchain lacks {path}"
+                )
+            return path
 
-        parts: list[str] = []
-        if target:
-            parts.append(f"--target={target}")
-        for include in includes:
-            parts.append(f"-isystem {include}")
-        for define in defines:
-            parts.append(f"-D{define}")
-        return " ".join(parts)
+        include_args: list[str] = []
+        sysroot = self._sdk_sysroot(ctx)
+        if sysroot:
+            include_args.append(f"--sysroot={sysroot}")
+        for directory in (
+            os.path.join(toolchain, "include"),
+            os.path.join(toolchain, "usr", "include"),
+            os.path.join(sysroot, "usr", "include"),
+        ):
+            if directory and os.path.isdir(directory):
+                include_args.append(f"-isystem {directory}")
+
+        target_key = self._rust_target.replace("-", "_")
+        target_upper = target_key.upper()
+
+        env = self._cargo_env(ctx)
+        env.update(
+            {
+                f"CC_{target_key}": tool("gcc"),
+                f"CXX_{target_key}": tool("g++"),
+                f"AR_{target_key}": tool("ar"),
+                f"RANLIB_{target_key}": tool("ranlib"),
+                f"CARGO_TARGET_{target_upper}_LINKER": tool("gcc"),
+                f"CARGO_TARGET_{target_upper}_RUSTFLAGS": (
+                    "-C target-feature=+crt-static "
+                    "-C link-self-contained=no"
+                ),
+                "BINDGEN_EXTRA_CLANG_ARGS": " ".join(include_args),
+            }
+        )
+        return env
 
     def _install_toolchains(self, ctx) -> BuildResult:
         root = ctx.getBuildDir()
@@ -1005,37 +902,10 @@ exec zig %(compiler)s -target "$ZIGCC_TARGET" $(printf '%%s' "$kept" | tail -n +
         return BuildResult.success()
 
     def _build_core(self, ctx) -> BuildResult:
-        root = ctx.getBuildDir()
-        bin_dir = self._wrapper_bin_dir(ctx)
-        zigcc = os.path.join(bin_dir, "zigcc")
-        zigcxx = os.path.join(bin_dir, "zigcxx")
-        for path in (zigcc, zigcxx):
-            if not os.path.isfile(path):
-                return BuildResult.fatal(
-                    f"missing generated Zig wrapper: {path}; "
-                    "run the 安装工具链 target first"
-                )
-
-        env = self._cargo_env(ctx)
         try:
-            bindgen_args = self._bindgen_extra_clang_args(ctx)
+            env = self._sdk_env(ctx)
         except RuntimeError as exc:
             return BuildResult.fatal(str(exc))
-
-        target_key = self._rust_target.replace("-", "_")
-        target_upper = target_key.upper()
-        env.update(
-            {
-                "ZIGCC_TARGET": self._zig_target,
-                f"CC_{target_key}": zigcc,
-                f"CXX_{target_key}": zigcxx,
-                f"CARGO_TARGET_{target_upper}_LINKER": zigcc,
-                f"CARGO_TARGET_{target_upper}_RUSTFLAGS": (
-                    "-C link-self-contained=no"
-                ),
-                "BINDGEN_EXTRA_CLANG_ARGS": bindgen_args,
-            }
-        )
 
         return self._run_command(
             f"cargo build honk-core ({self.arch})",
@@ -1054,7 +924,7 @@ exec zig %(compiler)s -target "$ZIGCC_TARGET" $(printf '%%s' "$kept" | tail -n +
                 "--target",
                 self._rust_target,
             ],
-            cwd=root,
+            cwd=ctx.getBuildDir(),
             env=env,
         )
 
