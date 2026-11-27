@@ -153,13 +153,31 @@ class HonkBuilderTests(unittest.TestCase):
 
             bindgen = env["BINDGEN_EXTRA_CLANG_ARGS"]
             sysroot = builder._sdk_sysroot(ctx)
-            self.assertIn(f"--sysroot={sysroot}", bindgen)
+            self.assertNotIn("--sysroot", bindgen)
             self.assertIn(f"-isystem {os.path.join(toolchain, 'include')}", bindgen)
             self.assertIn(
                 f"-isystem {os.path.join(sysroot, 'usr', 'include')}",
                 bindgen,
             )
             self.assertIn(os.path.join(toolchain, "bin"), env["PATH"])
+
+            cmake_file = env.get("CMAKE_TOOLCHAIN_FILE", "")
+            self.assertTrue(os.path.isfile(cmake_file), cmake_file)
+            with open(cmake_file, encoding="utf-8") as handle:
+                toolchain_cmake = handle.read()
+            self.assertIn("set(CMAKE_SYSTEM_NAME Linux)", toolchain_cmake)
+            self.assertIn("set(CMAKE_SYSTEM_PROCESSOR aarch64)", toolchain_cmake)
+            self.assertIn(
+                f'set(CMAKE_C_COMPILER "{os.path.join(bin_dir, f"{TOOLCHAIN_PREFIX}-gcc")}")',
+                toolchain_cmake,
+            )
+            self.assertIn(
+                f'set(CMAKE_CXX_COMPILER "{os.path.join(bin_dir, f"{TOOLCHAIN_PREFIX}-g++")}")',
+                toolchain_cmake,
+            )
+            self.assertNotIn("CMAKE_SYSROOT", toolchain_cmake)
+            self.assertIn("set(HAVE_STD_REGEX ON", toolchain_cmake)
+            self.assertIn("set(HAVE_STEADY_CLOCK ON", toolchain_cmake)
 
     def test_sysroot_is_empty_without_target_staging(self):
         with tempfile.TemporaryDirectory() as workspace:
