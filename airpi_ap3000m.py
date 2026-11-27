@@ -158,6 +158,7 @@ firmware = OpenWrt(
             feed = "packages",
             packages = [
                 "wget",
+                "unzip",
                 "btop",
                 "curl",
                 "vim-fuller",
