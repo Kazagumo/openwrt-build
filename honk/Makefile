@@ -10,7 +10,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=honk
-PKG_VERSION:=2026.10.24
+PKG_VERSION:=$(date "+%Y.%m.%d")
 PKG_RELEASE:=1
 
 PKG_LICENSE:=AGPL-3.0-only

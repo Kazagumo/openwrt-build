@@ -75,6 +75,11 @@ jobs:
           src=".build/src/openwrt-honk/honk/files/honk-core"
           test -f "$src"
           file "$src"
+          # OpenWrt is musl-only; a dynamic interpreter would not run there.
+          if readelf -l "$src" | grep -q INTERP; then
+            echo "error: $src is dynamically linked (PT_INTERP present)" >&2
+            exit 1
+          fi
           mkdir -p artifact
           cp -f "$src" artifact/honk-core
           chmod 0755 artifact/honk-core
