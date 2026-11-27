@@ -957,7 +957,53 @@ class HonkBuilder(Package):
             )
         return BuildResult.success()
 
+    def _ensure_unwind_library(self, ctx) -> BuildResult:
+        """Publish ``libunwind.a`` for Rust's musl static link.
+
+        Rust's std links the unwinder by name on musl
+        (``#[link(name = "unwind", kind = "static")]``), while the OpenWrt SDK
+        only ships GCC's own unwinder as ``libgcc_eh.a``.  That archive exports
+        the same Itanium ``_Unwind_*`` API, so a copy under the expected name
+        satisfies the link; the driver's later ``-lgcc_eh`` then adds nothing.
+        """
+        toolchain = self._sdk_toolchain_dir(ctx)
+        if not toolchain:
+            return BuildResult.fatal(
+                "OpenWrt SDK toolchain is missing; "
+                "run the 安装工具链 target first"
+            )
+
+        search_dirs = [os.path.join(toolchain, "lib")]
+        search_dirs += sorted(
+            glob.glob(os.path.join(toolchain, "lib", "gcc", "*", "*"))
+        )
+        for directory in search_dirs:
+            if os.path.isfile(os.path.join(directory, "libunwind.a")):
+                return BuildResult.success()
+
+        for directory in search_dirs:
+            source = os.path.join(directory, "libgcc_eh.a")
+            if not os.path.isfile(source):
+                continue
+            destination = os.path.join(directory, "libunwind.a")
+            try:
+                shutil.copyfile(source, destination)
+                os.chmod(destination, 0o644)
+            except OSError as exc:
+                return BuildResult.fatal(
+                    f"cannot provide {destination}: {exc}"
+                )
+            log.info("libunwind.a -> %s (from libgcc_eh.a)", destination)
+            return BuildResult.success()
+
+        return BuildResult.fatal(
+            f"cannot find libgcc_eh.a in {toolchain} to provide libunwind.a"
+        )
+
     def _build_core(self, ctx) -> BuildResult:
+        result = self._ensure_unwind_library(ctx)
+        if result.result != BUILD_SUCCESS:
+            return result
         try:
             env = self._sdk_env(ctx)
         except RuntimeError as exc:

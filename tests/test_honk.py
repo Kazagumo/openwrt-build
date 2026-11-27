@@ -179,6 +179,47 @@ class HonkBuilderTests(unittest.TestCase):
             self.assertIn("set(HAVE_STD_REGEX ON", toolchain_cmake)
             self.assertIn("set(HAVE_STEADY_CLOCK ON", toolchain_cmake)
 
+    def test_unwind_library_is_provided(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_sdk(workspace)
+            ctx = BuildCtx(workspace)
+            gcc_lib = os.path.join(
+                builder._sdk_toolchain_dir(ctx),
+                "lib",
+                "gcc",
+                "aarch64-openwrt-linux-musl",
+                "14.3.0",
+            )
+            os.makedirs(gcc_lib)
+            gcc_eh = os.path.join(gcc_lib, "libgcc_eh.a")
+            with open(gcc_eh, "wb") as handle:
+                handle.write(b"!<arch>\n")
+
+            result = builder._ensure_unwind_library(ctx)
+            self.assertEqual(result.result, 0, result.fail_msg)
+
+            unwind = os.path.join(gcc_lib, "libunwind.a")
+            self.assertTrue(os.path.isfile(unwind))
+            with open(unwind, "rb") as handle:
+                self.assertEqual(handle.read(), b"!<arch>\n")
+
+            # Idempotent: an existing libunwind.a is left alone.
+            with open(unwind, "wb") as handle:
+                handle.write(b"existing")
+            self.assertEqual(
+                builder._ensure_unwind_library(ctx).result, 0
+            )
+            with open(unwind, "rb") as handle:
+                self.assertEqual(handle.read(), b"existing")
+
+    def test_unwind_library_requires_gcc_eh(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_sdk(workspace)
+            ctx = BuildCtx(workspace)
+            result = builder._ensure_unwind_library(ctx)
+            self.assertEqual(result.result, BUILD_FATAL)
+            self.assertIn("libgcc_eh.a", result.fail_msg)
+
     def test_sysroot_is_empty_without_target_staging(self):
         with tempfile.TemporaryDirectory() as workspace:
             builder = make_sdk(workspace, sysroot=False)
