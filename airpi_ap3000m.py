@@ -140,7 +140,8 @@ firmware = OpenWrt(
         OpenWrtPackage.from_feed(
             feed = "daeuniverse",
             packages = [
-                "luci-app-honk"
+                "luci-app-honk",
+                "vmlinux-btf-builtin",
             ]
         ),
         # vendor packages(fanctrl,huawei modem,personal adjustment)
