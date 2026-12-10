@@ -28,6 +28,7 @@ from .feeds import (
     Feeds,
     PackageIndex,
     PackageLookupError,
+    feed_source_steps,
 )
 from .package import FeedPackages, OpenWrtPackage
 
@@ -138,6 +139,10 @@ class OpenWrt(Package):
                     ConditionalSteps(
                         when=self.needs_feeds,
                         steps=["写入Feeds配置", "更新Feeds"],
+                    ),
+                    ConditionalSteps(
+                        when=self.has_feed_sources,
+                        steps=["修改Feeds源码"],
                     ),
                     ConditionalSteps(
                         when=self.has_feeds,
@@ -298,6 +303,9 @@ class OpenWrt(Package):
 
     def has_feed_packages(self) -> bool:
         return bool(self.feed_packages())
+
+    def has_feed_sources(self) -> bool:
+        return any(feed.has_source for feed in self.feeds)
 
     def has_overrides(self) -> bool:
         return bool(self.local_override_packages())
@@ -504,6 +512,12 @@ class OpenWrt(Package):
         return [
             Step("feeds update -a", lambda ctx: self._feeds(ctx).update())
         ]
+
+    @build_step("修改Feeds源码")
+    def _feed_source_steps(self) -> list[Step]:
+        return feed_source_steps(
+            self.feeds, root_of=lambda ctx: self._root(ctx, self.src)
+        )
 
     @build_step("校验Feeds提交")
     def _verify_steps(self) -> list[Step]:

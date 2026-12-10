@@ -49,7 +49,7 @@ OpenWrt currently declares:
 | Target | Contents |
 | --- | --- |
 | `准备源码` | 获取源码、校验目标、config 源、override 包暂存 |
-| `更新/安装Feeds` | feeds 写入/更新/安装、本地包、包索引与校验 |
+| `更新/安装Feeds` | feeds 写入/更新/源码修改/安装、本地包、包索引与校验 |
 | `配置` | seed 重命名、配置生成、`make defconfig`、校验、diff |
 | `编译` | `准备源码` + `更新/安装Feeds` + `配置` + `make download -j` + `make -j` + 可选 `bin` 输出链接 |
 
@@ -176,7 +176,11 @@ ambiguous, so prefer an explicit concrete name in that case.
 feeds=(
     Feed("packages", "https://git.openwrt.org/feed/packages.git"),
     Feed("luci", "https://git.openwrt.org/project/luci.git"),
+    # Pin a feed instead of tracking its default branch:
     # Feed("luci", "https://git.openwrt.org/project/luci.git", commit="<40-hex>"),
+    # Patch the luci checkout after `feeds update`:
+    # Feed("luci", "https://git.openwrt.org/project/luci.git",
+    #      src=PackageSourceCode().applyPatches("./patches/luci")),
     Feed("routing", "https://git.openwrt.org/feed/routing.git",
          branch="openwrt-24.10"),
     Feed.local("myfeed", "./myfeed"),   # import a local directory as src-link
@@ -198,6 +202,22 @@ feeds=(
   `src-link` feed. The path is resolved at declaration time, must be a
   directory, and cannot carry a commit or branch. Packages from it are
   declared with `OpenWrtPackage(name, feed="myfeed")`.
+- `Feed(..., src=PackageSourceCode())` carries source modifications that are
+  applied to the checked-out feed tree right after `feeds update -a` and
+  before feed packages are installed, so patched or added files are what
+  `feeds install` and the build actually see. The same actions used for
+  packages work here — `copyFiles`, `applyPatches`, `fetchUrl`,
+  `fetchFromZip` — but they are rooted at `feeds/<name>` (or the declared path
+  for `src-link` feeds) instead of a build directory. Do not use a git fetch
+  with `dest=""`: it would replace the feed checkout itself. `applyPatches` is
+  idempotent (already-applied patches are skipped), so re-running a build does
+  not fail on the second pass. Because a patched checkout would make
+  `git pull --ff-only` fail once upstream touches the same files, a `src-git`
+  feed with `src` is reset (`git reset --hard`, `git clean -fd`) before
+  `feeds update -a` when it carries local changes; the modifications are then
+  re-applied, so the reset is lossless. `src-link` feeds are user-owned and are
+  never reset. A feed whose directory is missing fails with an explicit
+  "not checked out" error instead of silently creating it.
 - Only declared packages are installed; `feeds install -a` is never used.
   Before any `feeds install` runs, every declared feed package is resolved
   against `feeds/<feed>.index`; all missing or ambiguous names are reported in

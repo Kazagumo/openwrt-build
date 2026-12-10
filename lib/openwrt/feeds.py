@@ -9,10 +9,17 @@ from dataclasses import dataclass
 from typing import Iterable, Optional
 
 from lib.arguments import ArgumentValidator
-from lib.build import BUILD_SUCCESS, BuildResult
+from lib.build import BUILD_SUCCESS, BuildCtx, BuildResult, Step
+from lib.package import PackageSourceCode
 from lib.tools import make as make_tools
 from lib.tools import run as run_tools
-from lib.tools.git import current_branch, head_commit, switch_branch
+from lib.tools.git import (
+    current_branch,
+    git_error_detail,
+    head_commit,
+    run_git,
+    switch_branch,
+)
 
 log = logging.getLogger("openwrt-build")
 
@@ -49,6 +56,12 @@ class Feed:
     imports a local directory as a feed (no commit/branch), which is useful for
     out-of-tree feeds.  The directory is validated when ``feeds.conf`` is
     written, so an earlier build step may create it first.
+
+    ``src`` optionally carries a :class:`PackageSourceCode` whose actions are
+    applied to the checked-out feed tree after ``feeds update`` — the same
+    copy/patch/download actions a package uses, but rooted at the feed
+    directory instead of a build directory.  Git fetch actions are meant for
+    other destinations: fetching into the feed root would replace the checkout.
     """
 
     def __init__(
@@ -59,9 +72,18 @@ class Feed:
         commit: str = "",
         branch: str = "",
         type: str = "src-git",
+        src: Optional[PackageSourceCode] = None,
     ) -> None:
         validator = ArgumentValidator()
         self.name = _validate_feed_name(name, allow_local=False)
+        src = validator.validate(
+            src,
+            "feed source modifications",
+            PackageSourceCode,
+            optional=True,
+            error=TypeError,
+        )
+        self.src = src
         validator.validate(
             type, "feed type", str, choices=("src-git", "src-link")
         )
@@ -111,6 +133,11 @@ class Feed:
     def is_local(self) -> bool:
         return self.type == "src-link"
 
+    @property
+    def has_source(self) -> bool:
+        """True when the feed declares modifications to apply after update."""
+        return self.src is not None
+
     def conf_line(self) -> str:
         source = self.url
         if self.branch:
@@ -122,8 +149,61 @@ class Feed:
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return (
             f"Feed({self.name!r}, {self.url!r}, type={self.type!r}, "
-            f"commit={self.commit!r}, branch={self.branch!r})"
+            f"commit={self.commit!r}, branch={self.branch!r}, "
+            f"src={'set' if self.src is not None else None})"
         )
+
+
+def feed_checkout_dir(feed: Feed, openwrt_root: str) -> str:
+    """Return the directory ``feed`` is checked out into."""
+    if feed.is_local:
+        return feed.url
+    return os.path.join(openwrt_root, "feeds", feed.name)
+
+
+def feed_source_steps(feeds: Iterable[Feed], root_of) -> list[Step]:
+    """Build steps applying each feed's ``src`` to its checkout.
+
+    ``root_of`` maps a :class:`BuildCtx` to the OpenWrt source root, so the
+    steps stay valid when the plan is built before that root is known.  Every
+    action runs scoped to the feed directory, which means recipes can reuse the
+    same ``PackageSourceCode`` actions (``copyFiles``, ``applyPatches``,
+    ``fetchUrl``) they use for packages.
+    """
+    declared = list(feeds)
+    steps: list[Step] = []
+    for feed in declared:
+        if feed.src is None:
+            continue
+
+        def check(ctx: BuildCtx, feed: Feed = feed) -> BuildResult:
+            # Unscoped on purpose: the executor creates a step's scope
+            # directory before running it, so the check must happen before
+            # any scoped action can create an empty checkout.
+            root = feed_checkout_dir(feed, root_of(ctx))
+            if not os.path.isdir(root):
+                return BuildResult.fatal(
+                    f"feed {feed.name!r} is not checked out at {root}; "
+                    "run feeds update first"
+                )
+            return BuildResult.success()
+
+        steps.append(Step(f"verify feed {feed.name} checkout", check))
+
+        def scope(ctx: BuildCtx, feed: Feed = feed) -> str:
+            # Called with the parent context; the executor then runs each
+            # action with this directory as its build directory.
+            return feed_checkout_dir(feed, root_of(ctx))
+
+        for action in feed.src.getActions():
+            steps.append(
+                Step(
+                    f"feed {feed.name}: {action.description}",
+                    action.run,
+                    scope=scope,
+                )
+            )
+    return steps
 
 
 def _feed_from_source(source: str) -> Optional[str]:
@@ -480,6 +560,9 @@ class Feeds:
         script = self._script()
         if not os.path.isfile(script):
             return BuildResult.fatal(f"{script} does not exist")
+        reset = self.reset_modified_feeds()
+        if reset.result != BUILD_SUCCESS:
+            return reset
         switched = self.switch_branches()
         if switched.result != BUILD_SUCCESS:
             return switched
@@ -494,6 +577,72 @@ class Feeds:
             if proc.returncode == run_tools.RETURNCODE_MISSING:
                 return BuildResult.fatal(detail)
             return BuildResult.recoverable(detail)
+        return BuildResult.success()
+
+    # -- source modifications ------------------------------------------
+    def feed_dir(self, name: str) -> str:
+        """Return the directory a declared feed is checked out into.
+
+        ``src-link`` feeds live at their declared path; ``src-git`` feeds are
+        cloned by ``scripts/feeds`` into ``<openwrt_root>/feeds/<name>``.
+        """
+        name = _validate_feed_name(name)
+        for feed in self.declared:
+            if feed.name == name:
+                return feed_checkout_dir(feed, self.openwrt_root)
+        return os.path.join(self.openwrt_root, "feeds", name)
+
+    def source_steps(self) -> list[Step]:
+        """Return steps applying each feed's ``src`` to its checked-out tree."""
+        return feed_source_steps(
+            self.declared, lambda ctx: self.openwrt_root
+        )
+
+    def apply_sources(self, ctx: BuildCtx) -> BuildResult:
+        """Apply declared ``src`` modifications to checked-out feeds."""
+        for step in self.source_steps():
+            scope = step.scope(ctx) if step.scope is not None else None
+            run_ctx = ctx.scoped(scope) if scope else ctx
+            result = step(run_ctx)
+            if result.result != BUILD_SUCCESS:
+                return result
+        return BuildResult.success()
+
+    def reset_modified_feeds(self) -> BuildResult:
+        """Discard local edits in feeds that declare ``src``.
+
+        A previous build patched those feeds, and ``git pull --ff-only`` fails
+        when upstream also touched the same files.  The modifications are
+        re-applied right after update, so resetting is lossless; local
+        ``src-link`` feeds are never touched because they are user-owned.
+        """
+        for feed in self.declared:
+            if feed.src is None or feed.is_local:
+                continue
+            repo = os.path.join(self.openwrt_root, "feeds", feed.name)
+            if not os.path.isdir(os.path.join(repo, ".git")):
+                continue
+
+            status = run_git("-C", repo, "status", "--porcelain")
+            if status.returncode != 0:
+                return BuildResult.fatal(
+                    f"cannot inspect feed {feed.name!r}: "
+                    f"{git_error_detail(status)}"
+                )
+            if not status.stdout.strip():
+                continue
+
+            log.info(
+                "feed %s carries local modifications; resetting before update",
+                feed.name,
+            )
+            for args in (("reset", "--hard"), ("clean", "-fd")):
+                proc = run_git("-C", repo, *args)
+                if proc.returncode != 0:
+                    return BuildResult.fatal(
+                        f"cannot reset feed {feed.name!r}: "
+                        f"{git_error_detail(proc)}"
+                    )
         return BuildResult.success()
 
     def verify_commits(self) -> BuildResult:

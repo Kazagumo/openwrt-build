@@ -104,6 +104,68 @@ class OpenWrtDeclarationTests(unittest.TestCase):
             "编译",
         )
 
+    def test_feed_source_steps_are_scoped_to_the_checkout(self):
+        mods = os.path.join(self.tmp, "feed-mods")
+        os.makedirs(mods)
+        with open(
+            os.path.join(mods, "local.conf"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("x\n")
+
+        firmware = make_openwrt(
+            [],
+            feeds=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    src=PackageSourceCode().copyFiles(mods, dest=""),
+                ),
+                Feed("packages", "https://example.com/packages.git"),
+            ),
+        )
+        self.assertTrue(firmware.has_feed_sources())
+
+        plan = firmware.getBuildPlan(["更新/安装Feeds"])
+        steps = [step for entry in plan for step in entry.iter_steps()]
+        descriptions = [step.description for step in steps]
+        self.assertIn("feeds update -a", descriptions)
+        source_step = next(
+            step for step in steps if step.description.startswith("feed luci:")
+        )
+        self.assertLess(
+            descriptions.index("feeds update -a"),
+            descriptions.index(source_step.description),
+        )
+        self.assertLess(
+            descriptions.index(source_step.description),
+            descriptions.index("verify pinned feed commits"),
+        )
+
+        # The scope resolves lazily, so the plan does not need the checkout.
+        ctx = BuildCtx(self.tmp)
+        self.assertEqual(
+            source_step.scope(ctx),
+            os.path.join(
+                self.tmp, "src", "openwrt", "feeds", "luci"
+            ),
+        )
+
+    def test_no_feed_sources_means_no_step(self):
+        firmware = make_openwrt(
+            [],
+            feeds=(Feed("luci", "https://example.com/luci.git"),),
+        )
+        self.assertFalse(firmware.has_feed_sources())
+        plan = firmware.getBuildPlan(["更新/安装Feeds"])
+        descriptions = [
+            step.description
+            for entry in plan
+            for step in entry.iter_steps()
+        ]
+        self.assertFalse(
+            [text for text in descriptions if text.startswith("feed ")]
+        )
+
     def test_dry_run_shows_target_hierarchy(self):
         hello = self._local_package("hello")
         firmware = make_openwrt(

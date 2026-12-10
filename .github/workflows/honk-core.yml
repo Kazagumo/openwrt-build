@@ -56,16 +56,42 @@ jobs:
           cargo --version
 
       - name: Build honk-core
+        id: build
+        continue-on-error: true
         run: python3 build-honk.py
 
-      - name: Upload build logs on failure
-        if: failure()
+      - name: Upload build logs (first attempt)
+        if: steps.build.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: honk-core-build-logs
           path: .build/logs/
           if-no-files-found: ignore
           retention-days: 7
+
+      # A failed build is retried once with debug logging so the second run
+      # carries enough detail to diagnose it.  cargo reuses the target
+      # directory, so the retry mostly replays the same failure quickly.
+      - name: Retry build honk-core (verbose)
+        id: retry
+        if: steps.build.outcome == 'failure'
+        continue-on-error: true
+        run: python3 build-honk.py --verbose
+
+      - name: Upload build logs (verbose retry)
+        if: steps.retry.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: honk-core-build-logs-verbose
+          path: .build/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Fail when both attempts failed
+        if: steps.build.outcome == 'failure' && steps.retry.outcome != 'success'
+        run: |
+          echo "::error::honk-core build failed on the initial and the verbose retry; see the honk-core-build-logs artifacts"
+          exit 1
 
       - name: Collect honk-core
         env:

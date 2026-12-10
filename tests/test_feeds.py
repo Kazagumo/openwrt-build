@@ -5,8 +5,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from lib.build import BUILD_FATAL, BUILD_SUCCESS, BuildResult
+from lib.build import BUILD_FATAL, BUILD_SUCCESS, BuildCtx, BuildResult
+from lib.executor import execute_steps
 from lib.openwrt import Feed, Feeds, PackageIndex
+from lib.package import PackageSourceCode
 from lib.openwrt import feeds as feeds_module
 from lib.tools import make as make_module
 from lib.tools import run as run_module
@@ -85,6 +87,198 @@ class FeedTests(unittest.TestCase):
             Feed("myfeed", tempfile.mkdtemp(), type="src-link", commit="a" * 40)
         with self.assertRaises(ValueError):
             Feed("myfeed", tempfile.mkdtemp(), type="src-link", branch="main")
+
+
+class FeedSourceTests(unittest.TestCase):
+    """``Feed(src=...)`` applies package-style actions to a feed checkout."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = os.path.join(self.tmp, "openwrt")
+        self.checkout = os.path.join(self.root, "feeds", "luci")
+        os.makedirs(self.checkout)
+        self.mods = os.path.join(self.tmp, "mods")
+        os.makedirs(self.mods)
+        with open(
+            os.path.join(self.mods, "override.conf"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("enabled\n")
+
+    def _source(self):
+        return PackageSourceCode().copyFiles(self.mods, dest="")
+
+    def test_feed_accepts_source(self):
+        src = self._source()
+        feed = Feed("luci", "https://example.com/luci.git", src=src)
+        self.assertIs(feed.src, src)
+        self.assertTrue(feed.has_source)
+        self.assertFalse(
+            Feed("luci", "https://example.com/luci.git").has_source
+        )
+
+    def test_feed_rejects_bad_source(self):
+        with self.assertRaises(TypeError):
+            Feed("luci", "https://example.com/luci.git", src="patch")
+
+    def test_feed_dir(self):
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(Feed("luci", "https://example.com/luci.git"),),
+        )
+        self.assertEqual(feeds.feed_dir("luci"), self.checkout)
+
+    def test_local_feed_dir_is_its_path(self):
+        local = os.path.join(self.tmp, "myfeed")
+        os.makedirs(local)
+        feeds = Feeds(
+            self.root, self.tmp, declared=(Feed.local("myfeed", local),)
+        )
+        self.assertEqual(feeds.feed_dir("myfeed"), local)
+
+    def test_source_steps_are_scoped_to_the_checkout(self):
+        feed = Feed("luci", "https://example.com/luci.git", src=self._source())
+        feeds = Feeds(self.root, self.tmp, declared=(feed,))
+        steps = feeds.source_steps()
+        self.assertEqual(
+            [step.description.split(":")[0] for step in steps],
+            ["verify feed luci checkout", "feed luci"],
+        )
+        check, action = steps
+        self.assertIsNone(check.scope)
+        ctx = BuildCtx(self.tmp)
+        self.assertEqual(action.scope(ctx), self.checkout)
+
+    def test_executor_applies_source_and_skips_missing_checkout(self):
+        feed = Feed("luci", "https://example.com/luci.git", src=self._source())
+        feeds = Feeds(self.root, self.tmp, declared=(feed,))
+        steps = feeds.source_steps()
+        workspace = tempfile.mkdtemp(dir=self.tmp)
+        ctx = BuildCtx(workspace)
+
+        self.assertEqual(execute_steps(steps, ctx).result, BUILD_SUCCESS)
+        self.assertTrue(
+            os.path.isfile(os.path.join(self.checkout, "override.conf"))
+        )
+
+        shutil.rmtree(self.checkout)
+        failed = execute_steps(steps, ctx)
+        self.assertEqual(failed.result, BUILD_FATAL)
+        self.assertIn("not checked out", failed.fail_msg)
+        # The executor must not create an empty checkout for the action.
+        self.assertFalse(os.path.exists(self.checkout))
+
+    def test_reset_discards_edits_only_for_feeds_with_source(self):
+        repo = os.path.join(self.root, "feeds", "luci")
+        shutil.rmtree(repo)
+        os.makedirs(repo)
+        subprocess.run(
+            ["git", "init", "-q", repo],
+            check=True, capture_output=True,
+        )
+        for key, value in (
+            ("user.email", "test@example.com"),
+            ("user.name", "test"),
+        ):
+            subprocess.run(
+                ["git", "-C", repo, "config", key, value],
+                check=True, capture_output=True,
+            )
+        tracked = os.path.join(repo, "Makefile")
+        with open(tracked, "w", encoding="utf-8") as handle:
+            handle.write("original\n")
+        subprocess.run(
+            ["git", "-C", repo, "add", "Makefile"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", repo, "commit", "-qm", "init"],
+            check=True, capture_output=True,
+        )
+
+        with open(tracked, "w", encoding="utf-8") as handle:
+            handle.write("patched\n")
+        with open(os.path.join(repo, "added.txt"), "w", encoding="utf-8") as handle:
+            handle.write("copied\n")
+
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    src=self._source(),
+                ),
+                Feed.local("myfeed", self.mods),
+            ),
+        )
+        result = feeds.reset_modified_feeds()
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        with open(tracked, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "original\n")
+        self.assertFalse(os.path.exists(os.path.join(repo, "added.txt")))
+        # The src-link feed is user-owned and keeps its files.
+        self.assertTrue(os.path.isfile(os.path.join(self.mods, "override.conf")))
+
+    def test_reset_leaves_clean_feed_alone(self):
+        repo = os.path.join(self.root, "feeds", "luci")
+        shutil.rmtree(repo)
+        os.makedirs(repo)
+        subprocess.run(
+            ["git", "init", "-q", repo], check=True, capture_output=True
+        )
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(
+                Feed(
+                    "luci",
+                    "https://example.com/luci.git",
+                    src=self._source(),
+                ),
+            ),
+        )
+        self.assertEqual(feeds.reset_modified_feeds().result, BUILD_SUCCESS)
+        self.assertTrue(os.path.isdir(os.path.join(repo, ".git")))
+
+    def test_verify_step_reports_missing_checkout(self):
+        shutil.rmtree(self.checkout)
+        feed = Feed("luci", "https://example.com/luci.git", src=self._source())
+        feeds = Feeds(self.root, self.tmp, declared=(feed,))
+        check = feeds.source_steps()[0]
+        result = check(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("run feeds update first", result.fail_msg)
+
+    def test_apply_sources_writes_into_the_checkout(self):
+        feed = Feed("luci", "https://example.com/luci.git", src=self._source())
+        feeds = Feeds(self.root, self.tmp, declared=(feed,))
+        result = feeds.apply_sources(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        self.assertTrue(
+            os.path.isfile(os.path.join(self.checkout, "override.conf"))
+        )
+
+    def test_feeds_without_source_produce_no_steps(self):
+        feeds = Feeds(
+            self.root,
+            self.tmp,
+            declared=(Feed("luci", "https://example.com/luci.git"),),
+        )
+        self.assertEqual(feeds.source_steps(), [])
+
+    def test_missing_checkout_fails(self):
+        shutil.rmtree(self.checkout)
+        feed = Feed("luci", "https://example.com/luci.git", src=self._source())
+        feeds = Feeds(self.root, self.tmp, declared=(feed,))
+        result = feeds.apply_sources(BuildCtx(self.tmp))
+        self.assertEqual(result.result, BUILD_FATAL)
+        self.assertIn("not checked out", result.fail_msg)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.checkout, "override.conf"))
+        )
 
 
 class PackageIndexTests(unittest.TestCase):

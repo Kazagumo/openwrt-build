@@ -7,6 +7,8 @@ from .feeds import (
     PackageEntry,
     PackageIndex,
     PackageLookupError,
+    feed_checkout_dir,
+    feed_source_steps,
 )
 from .package import FeedPackages, OpenWrtPackage, PackageResolution
 from .target import OpenWrt, validate_packages
@@ -22,5 +24,7 @@ __all__ = [
     "PackageIndex",
     "PackageLookupError",
     "PackageResolution",
+    "feed_checkout_dir",
+    "feed_source_steps",
     "validate_packages",
 ]
