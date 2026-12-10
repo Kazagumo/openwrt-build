@@ -1,0 +1,111 @@
+# honk Build
+
+`honk/honk.py` (`HonkBuilder`) builds `honk-core` for OpenWrt with an OpenWrt
+SDK toolchain and drops the binary into the prepared `openwrt-honk` tree.
+`build-honk.py` is the CI entry point for the same recipe.
+
+## Why This Recipe Is Separate
+
+Upstream `daeuniverse/honk` builds in an Alpine container. OpenWrt cannot use
+that binary, so this recipe cross-compiles with the **firmware's own SDK**
+(gcc 14.3.0 + musl 1.2.5), which keeps `boring-sys`, jemalloc and `rusqlite`
+linked against the same libc the device runs. No container runtime and no Zig.
+
+## Pinned Inputs
+
+All at `honk/honk.py:70-85`; bumping the SDK means bumping all of them together:
+
+| Constant | Value |
+|----------|-------|
+| `SDK_VERSION` | `25.12.4` |
+| `SDK_TARGET` | `mediatek/filogic` |
+| `SDK_ARCHIVE` | the published `.tar.zst` name |
+| `SDK_URL` | `downloads.openwrt.org/.../targets/<target>/<archive>` |
+| `SDK_SHA256` | checksum from the release `sha256sums` |
+
+`ARCH_TARGETS` only declares `aarch64`; each extra architecture needs its own
+SDK download, so add one deliberately.
+
+## Targets and Steps
+
+`BuildTarget` groups (`:175-210`): 准备源码 → 安装工具链 → 编译 →
+更新openwrt-honk. Step names are Chinese, matching the rest of the framework.
+
+安装工具链 order matters:
+
+1. 检查构建环境 — `REQUIRED_TOOLS` plus host tool checks.
+2. 安装SDK工具链 — `_install_sdk` (`:521`): download, verify sha256, `zstd -d`,
+   `tar -xf`, atomic move to `.build/tools/sdk-<version>`, drop the archives.
+   Re-running is cheap because an extracted tree short-circuits.
+3. 安装Rust工具链 — reads both `rust-toolchain.toml` files (`stable` and the
+   eBPF nightly) and adds the musl target.
+4. 安装bpf-linker — version/sha256 from the upstream `.github/ci/pins.env`.
+
+## Cross-Build Environment
+
+`_sdk_env` (`:698`) is the single place that wires the toolchain:
+
+- `CC_/CXX_/AR_/RANLIB_aarch64_unknown_linux_musl` → SDK binaries
+- `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER` → SDK gcc
+- `CARGO_TARGET_..._RUSTFLAGS` → `-C target-feature=+crt-static -C link-self-contained=no`
+- `BINDGEN_EXTRA_CLANG_ARGS` → `-isystem` entries inside the SDK
+- `STAGING_DIR` / `STAGING_DIR_HOST` → required, see below
+- `CMAKE_TOOLCHAIN_FILE` → generated file, see below
+
+Three hard-won details:
+
+1. **`STAGING_DIR` must be set.** The SDK's gcc `specs` file injects
+   `-idirafter %:getenv(STAGING_DIR /usr/include)` and
+   `-L %:getenv(STAGING_DIR /usr/lib)`; with the variable unset gcc only warns
+   and expands to nothing, corrupting the next argument. OpenWrt's own
+   `rules.mk:183` exports it for exactly this reason.
+2. **CMake must be told it is cross compiling.** `_write_cmake_toolchain`
+   (`:650`) writes `CMAKE_SYSTEM_NAME Linux` + compilers + pre-set
+   `HAVE_STD_REGEX`/`HAVE_STEADY_CLOCK`. Without it BoringSSL's bundled Google
+   Benchmark tries to *run* an aarch64 probe binary on the host and configure
+   fails ("Failed to determine the source files for the regular expression
+   backend").
+3. **`libunwind.a` does not exist in the SDK.** Rust's std links
+   `#[link(name = "unwind", kind = "static")]` on musl;
+   `_ensure_unwind_library` (`:1008`) publishes `libgcc_eh.a` under that name in
+   the toolchain's gcc lib directory, because `-C link-self-contained=no`
+   removed rustc's own copy from the search path.
+
+## eBPF
+
+`_build_ebpf` (`:927`) builds with the pinned nightly and `-Zbuild-std=core`.
+`_check_btf` (`:949`) asserts the object has a `.BTF` section **and** writes
+`honk-ebpf.toolchain` next to it. The stamp is mandatory: `honk-core/build.rs`
+only reuses an object whose stamp matches `crates/honk-ebpf/rust-toolchain.toml`
+exactly (no newline), otherwise it shells out to `cargo +<nightly>` mid-build.
+
+## Features
+
+`HONK_FEATURES = "clash-api,ebpf,rprx,native-api,jemalloc"` (`:64`) is passed
+with `--no-default-features`, so the set is exact. `native-ui` is deliberately
+absent: it would require the doona release and an extra fetch.
+
+## Failure Reporting
+
+`_run_command(..., max_output=..., log_path=...)` (`:265-318`) writes the full
+output of the failing command to `.build/logs/<name>.log` and appends the path to
+the error. Keep that for any long-running build step; the default 800-character
+tail truncation is not enough for C/C++ compile errors.
+
+## CI
+
+`.github/workflows/honk-core.yml`:
+
+- manual dispatch only, `HONK_ARCH` fixed to `aarch64`
+- builds, then collects `honk-core` and asserts it has no `PT_INTERP` and no
+  `DT_NEEDED` (OpenWrt is musl, static only)
+- uploads `honk-core-aarch64`; **never** creates a release
+- on failure: uploads `.build/logs/`, retries once with `--verbose`, uploads the
+  second log set, and only fails the job when both attempts fail
+
+## Verification
+
+```bash
+python3 build-honk.py --dry-run
+python3 -m unittest tests.test_honk -q
+```

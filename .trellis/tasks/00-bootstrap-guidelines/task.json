@@ -1,0 +1,33 @@
+{
+  "id": "00-bootstrap-guidelines",
+  "name": "00-bootstrap-guidelines",
+  "title": "Bootstrap Guidelines",
+  "description": "Write .trellis/spec guidelines for the real codebase",
+  "status": "in_progress",
+  "dev_type": "docs",
+  "scope": null,
+  "package": null,
+  "priority": "P1",
+  "creator": "Kazagumo",
+  "assignee": "Kazagumo",
+  "createdAt": "2026-12-10",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": null,
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [],
+  "parent": null,
+  "relatedFiles": [
+    ".trellis/spec/guides/index.md",
+    ".trellis/spec/openwrt-build/core/",
+    ".trellis/spec/openwrt-build/openwrt/",
+    ".trellis/spec/openwrt-build/tooling/",
+    ".trellis/spec/openwrt-build/recipes/",
+    ".trellis/spec/openwrt-build/testing/"
+  ],
+  "notes": "Spec set written from source inspection; openwrt/support-files templates removed (build outputs, not packages)",
+  "meta": {}
+}
