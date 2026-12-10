@@ -75,6 +75,12 @@ firmware = OpenWrt(
             name = "daeuniverse",
             url = "https://github.com/daeuniverse/openwrt-packages.git",
             branch = "main",
+            src = PackageSourceCode()
+                .fetchFromGithub(
+                    owner = "daeuniverse",
+                    repo = "honk",
+                    dest = "honk/src"
+                )
         ),
         Feed.local(
             name = "vendor",
