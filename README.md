@@ -253,7 +253,7 @@ What `HonkRustEnv.prepare` installs under `.build/tools/honk-rust`:
 
 | Item | Pin |
 |------|-----|
-| rustup | `1.28.2` (`x86_64`/`aarch64` linux-musl, sha256 verified) |
+| rustup | `1.28.2`, gnu build on glibc hosts / musl build on musl hosts (`x86_64` and `aarch64`, sha256 verified) |
 | stable toolchain | channel from `<honk-src>/rust-toolchain.toml` |
 | eBPF nightly + `rust-src`/`llvm-tools` | channel from `crates/honk-ebpf/rust-toolchain.toml` |
 | target std | `aarch64-unknown-linux-musl` (constructor argument) |

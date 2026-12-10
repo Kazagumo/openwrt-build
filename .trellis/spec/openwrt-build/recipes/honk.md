@@ -119,8 +119,12 @@ passes `buildEnv.env(ctx)` into every `make` (`lib/openwrt/target.py:636-653`).
 Everything lands in `.build/tools/honk-rust`, and reruns skip existing
 toolchains, targets and bpf-linker.
 
-Pins that live in `honk/rustenv.py`: rustup `1.28.2` (+ per-host sha256),
-`bpf-linker` `0.11.0`.  Pins that come from the honk checkout: both toolchain
+Pins that live in `honk/rustenv.py`: rustup `1.28.2` (+ per-host sha256,
+gnu build on glibc hosts and musl build on musl hosts), `bpf-linker` `0.11.0`
+(always the static musl asset).  `host_rustup_triple()` reads
+`platform.libc_ver()`, because rustup installs toolchains for the triple it was
+built for: the musl build on a glibc box would install
+`x86_64-unknown-linux-musl` host toolchains there.  Pins that come from the honk checkout: both toolchain
 channels and the doona version.
 
 ## CI

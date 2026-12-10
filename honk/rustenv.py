@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import platform
 import shutil
 from typing import Callable
 
@@ -37,9 +38,18 @@ DEFAULT_RUST_TARGET = "aarch64-unknown-linux-musl"
 
 #: Host repository used by `rustup-init`; the archive path is immutable.
 RUSTUP_VERSION = "1.28.2"
+#: Both flavours are pinned: a glibc host installs native gnu toolchains, a musl
+#: host installs musl ones.  Using the musl build on a glibc machine would make
+#: rustup install x86_64-unknown-linux-musl host toolchains there.
 RUSTUP_INIT_SHA256 = {
+    "x86_64-unknown-linux-gnu": (
+        "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c"
+    ),
     "x86_64-unknown-linux-musl": (
         "e6599a1c7be58a2d8eaca66a80e0dc006d87bbcf780a58b7343d6e14c1605cb2"
+    ),
+    "aarch64-unknown-linux-gnu": (
+        "e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c"
     ),
     "aarch64-unknown-linux-musl": (
         "a97c8f56d7462908695348dd8c71ea6740c138ce303715793a690503a94fc9a9"
@@ -56,6 +66,41 @@ REQUIRED_HOST_TOOLS = ("tar", "zstd")
 
 BUILD_TIMEOUT = 3600
 QUERY_TIMEOUT = 120
+
+
+def host_rustup_triple() -> str:
+    """Return the rustup-init host triple for this build host.
+
+    A glibc machine must use the gnu build: rustup installs toolchains for the
+    triple it was built for, so the musl build would install
+    ``x86_64-unknown-linux-musl`` host toolchains on a glibc box.
+    """
+    if platform.system() != "Linux":
+        raise ValueError(
+            "the honk Rust environment supports Linux build hosts only; "
+            f"got {platform.system()!r}"
+        )
+
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        arch = "x86_64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "aarch64"
+    else:
+        raise ValueError(
+            f"unsupported build host architecture: {platform.machine()!r}"
+        )
+
+    libc = platform.libc_ver()[0].lower()
+    if libc == "musl":
+        return f"{arch}-unknown-linux-musl"
+    if libc == "glibc":
+        return f"{arch}-unknown-linux-gnu"
+    # Unknown libc (python may report ""): a musl loader is decisive,
+    # otherwise glibc is the safe default for Linux build machines.
+    if os.path.exists(f"/lib/ld-musl-{arch}.so.1"):
+        return f"{arch}-unknown-linux-musl"
+    return f"{arch}-unknown-linux-gnu"
 
 
 class HonkRustEnv:
@@ -147,6 +192,9 @@ class HonkRustEnv:
             return BuildResult.fatal(
                 "missing host tools for the honk Rust environment: "
                 + ", ".join(missing)
+                + " (Ubuntu/Debian: apt-get install "
+                + " ".join(missing)
+                + ")"
             )
 
         source = self.source(ctx)
@@ -201,7 +249,7 @@ class HonkRustEnv:
             return BuildResult.success()
 
         try:
-            host = host_bpf_linker_asset()
+            host = host_rustup_triple()
         except ValueError as exc:
             return BuildResult.fatal(str(exc))
         checksum = RUSTUP_INIT_SHA256.get(host)
@@ -262,11 +310,16 @@ class HonkRustEnv:
             line.split()[0] for line in proc.stdout.splitlines() if line.strip()
         )
 
+    def expected_toolchain(self, channel: str) -> str:
+        """Return the rustup toolchain name for ``channel`` on this host."""
+        return f"{channel}-{host_rustup_triple()}"
+
     def _install_toolchain(
         self, ctx: BuildCtx, channel: str, *, nightly_variant: bool
     ) -> BuildResult:
         installed = self._installed_toolchains(ctx)
-        if any(item.startswith(f"{channel}-") for item in installed):
+        expected = self.expected_toolchain(channel)
+        if expected in installed:
             if nightly_variant:
                 return self._add_components(ctx, channel)
             return BuildResult.success()

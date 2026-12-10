@@ -127,6 +127,10 @@ class HonkRustEnvTests(unittest.TestCase):
             rustenv_module.shutil, "which", return_value="/usr/bin/tool"
         ), mock.patch.object(
             rustenv_module,
+            "host_rustup_triple",
+            return_value="x86_64-unknown-linux-gnu",
+        ), mock.patch.object(
+            rustenv_module,
             "host_bpf_linker_asset",
             return_value="x86_64-unknown-linux-musl",
         ), mock.patch.object(
@@ -154,14 +158,101 @@ class HonkRustEnvTests(unittest.TestCase):
         ) as download, mock.patch.object(
             rustenv_module.run_tools, "run", side_effect=fake_run
         ), mock.patch.object(
+            rustenv_module,
+            "host_rustup_triple",
+            return_value="x86_64-unknown-linux-gnu",
+        ), mock.patch.object(
             HonkRustEnv,
             "_installed_toolchains",
-            return_value=("1.100.0-x86_64-unknown-linux-gnu", "nightly-2026-10-20-x86_64-unknown-linux-gnu"),
+            return_value=(
+                "1.100.0-x86_64-unknown-linux-gnu",
+                "nightly-2026-10-20-x86_64-unknown-linux-gnu",
+            ),
         ):
             result = self.env.prepare(self.ctx)
 
         self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
         download.assert_not_called()
+
+    def test_host_triple_follows_the_libc(self):
+        cases = (
+            ("glibc", "x86_64-unknown-linux-gnu"),
+            ("musl", "x86_64-unknown-linux-musl"),
+        )
+        for libc, expected in cases:
+            with mock.patch.object(
+                rustenv_module.platform, "system", return_value="Linux"
+            ), mock.patch.object(
+                rustenv_module.platform, "machine", return_value="x86_64"
+            ), mock.patch.object(
+                rustenv_module.platform, "libc_ver",
+                return_value=(libc, "2.35"),
+            ):
+                self.assertEqual(
+                    rustenv_module.host_rustup_triple(), expected
+                )
+
+    def test_host_triple_rejects_non_linux(self):
+        with mock.patch.object(
+            rustenv_module.platform, "system", return_value="Darwin"
+        ):
+            with self.assertRaises(ValueError):
+                rustenv_module.host_rustup_triple()
+
+    def test_expected_toolchain_uses_the_host(self):
+        with mock.patch.object(
+            rustenv_module,
+            "host_rustup_triple",
+            return_value="x86_64-unknown-linux-gnu",
+        ):
+            self.assertEqual(
+                self.env.expected_toolchain("1.100.0"),
+                "1.100.0-x86_64-unknown-linux-gnu",
+            )
+
+    def test_musl_only_install_is_replaced_by_the_gnu_toolchain(self):
+        self._make_installed()
+        seen = []
+
+        def recording_run(args, **kwargs):
+            seen.append(list(args))
+            return fake_run(args, **kwargs)
+
+        with mock.patch.object(
+            rustenv_module.shutil, "which", return_value="/usr/bin/tool"
+        ), mock.patch.object(
+            rustenv_module,
+            "host_rustup_triple",
+            return_value="x86_64-unknown-linux-gnu",
+        ), mock.patch.object(
+            rustenv_module, "download_file"
+        ), mock.patch.object(
+            rustenv_module.run_tools, "run", side_effect=recording_run
+        ), mock.patch.object(
+            HonkRustEnv,
+            "_installed_toolchains",
+            return_value=(
+                "1.100.0-x86_64-unknown-linux-musl",
+                "nightly-2026-10-20-x86_64-unknown-linux-musl",
+            ),
+        ):
+            result = self.env.prepare(self.ctx)
+
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        installs = [
+            args for args in seen
+            if "toolchain" in args and "install" in args
+        ]
+        self.assertTrue(installs, "gnu toolchains were not installed")
+        joined = [" ".join(args) for args in installs]
+        self.assertTrue(
+            any("1.100.0" in line for line in joined),
+            joined,
+        )
+        self.assertTrue(
+            any("nightly-2026-10-20" in line for line in joined),
+            joined,
+        )
 
     def _fake_download(self, url, dest, *, sha256=""):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
