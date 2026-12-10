@@ -32,9 +32,10 @@ Rules:
 
 - The module-level `firmware`/`honk` object exists so tests and `--dry-run`
   can import it without executing a build.
-- Do not call `callBuildTarget` at import time. `airpi_ap3000m.py:199` still
-  does it without an `if __name__ == "__main__"` guard, so importing that module
-  starts a build; prefer the `examples/x86_64_generic.py` shape when editing it.
+- Do not call `callBuildTarget` at import time. Both reference recipes now end
+  with `if __name__ == "__main__": raise SystemExit(callBuildTarget(...))`
+  (`airpi_ap3000m.py:209`, `examples/x86_64_generic.py:60-61`), so importing a
+  recipe never starts a build.
 - `examples/x86_64_generic.py:6` inserts the repository root on `sys.path` so
   the script runs from anywhere; recipes at the repository root do not need it
   but must be run from the root for relative paths to resolve.
@@ -62,10 +63,15 @@ for these constants.
 | override a core package | `OpenWrtPackage(name, path=..., override=True)` |
 | extra kernel/config symbols | `extraConfig=` (appended verbatim, then validated) |
 
-`airpi_ap3000m.py:14-27` keeps long kernel config in a module-level string and
+`airpi_ap3000m.py:23-36` keeps long kernel config in a module-level string and
 passes it as `extraConfig=`; that is the expected style for multi-line verbatim
-config. `:29-197` is then a single `OpenWrt(...)` declaration, including feeds
-that carry their own source (`:74-84`).
+config. `:38-204` is then a single `OpenWrt(...)` declaration, including feeds
+that carry their own source (`:84-95`) and the toolchain hook
+`buildEnv=honk_rust_env` (`:62`).
+
+A recipe is descriptive: no classes, no helper functions. Anything that needs
+logic lives in a module (`honk/rustenv.py`, `lib/...`) and the recipe only
+builds the object and passes it in.
 
 ## CLI
 

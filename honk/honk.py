@@ -55,6 +55,40 @@ from lib.tools.download import download_file
 log = logging.getLogger("openwrt-build")
 
 
+def read_toolchain_channel(path: str) -> str:
+    """Read ``channel = "..."`` from a ``rust-toolchain.toml`` file."""
+    with open(path, "r", encoding="utf-8") as handle:
+        content = handle.read()
+    match = re.search(r'^\s*channel\s*=\s*"([^"]+)"', content, re.MULTILINE)
+    if match is None:
+        raise ValueError(f"{path} has no toolchain channel")
+    return match.group(1)
+
+
+def host_bpf_linker_asset() -> str:
+    """Return the bpf-linker release asset triple for the build host."""
+    system = platform.system()
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        arch = "x86_64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "aarch64"
+    else:
+        raise ValueError(
+            "bpf-linker has no prebuilt release for this host "
+            f"architecture: {platform.machine()!r}"
+        )
+
+    if system == "Linux":
+        return f"{arch}-unknown-linux-musl"
+    if system == "Darwin":
+        return f"{arch}-apple-darwin"
+    raise ValueError(
+        "bpf-linker prebuilt releases are supported only for Linux "
+        f"and macOS hosts, not {system!r}"
+    )
+
+
 class HonkBuilder(Package):
     """Prepare a locally built honk package on top of openwrt-honk."""
 
@@ -220,14 +254,7 @@ class HonkBuilder(Package):
     @staticmethod
     def _read_channel(path: str) -> str:
         """Read ``channel = "..."`` from a rust-toolchain.toml file."""
-        match = re.search(
-            r'^\s*channel\s*=\s*"([^"]+)"',
-            HonkBuilder._read_text(path),
-            re.MULTILINE,
-        )
-        if match is None:
-            raise ValueError(f"{path} has no toolchain channel")
-        return match.group(1)
+        return read_toolchain_channel(path)
 
     @staticmethod
     def _read_env_file(path: str) -> dict[str, str]:
@@ -395,26 +422,7 @@ class HonkBuilder(Package):
     @staticmethod
     def _host_bpf_linker_asset() -> str:
         """Return the release asset triple for the build host."""
-        system = platform.system()
-        machine = platform.machine().lower()
-        if machine in ("x86_64", "amd64"):
-            arch = "x86_64"
-        elif machine in ("aarch64", "arm64"):
-            arch = "aarch64"
-        else:
-            raise ValueError(
-                "bpf-linker has no prebuilt release for this host "
-                f"architecture: {platform.machine()!r}"
-            )
-
-        if system == "Linux":
-            return f"{arch}-unknown-linux-musl"
-        if system == "Darwin":
-            return f"{arch}-apple-darwin"
-        raise ValueError(
-            "bpf-linker prebuilt releases are supported only for Linux "
-            f"and macOS hosts, not {system!r}"
-        )
+        return host_bpf_linker_asset()
 
     @staticmethod
     def _scope(relative: str):

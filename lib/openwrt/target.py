@@ -54,6 +54,7 @@ class OpenWrt(Package):
         output: str = "",
         feeds: Iterable = (),
         packages: Iterable = (),
+        buildEnv: Optional[object] = None,
     ) -> None:
         validator = ArgumentValidator()
         src = validator.validate(
@@ -83,6 +84,7 @@ class OpenWrt(Package):
         output = validator.validate(
             output, "output", str, error=TypeError
         ).strip()
+        buildEnv = _validate_build_env(buildEnv)
 
         super().__init__("openwrt", src)
 
@@ -91,6 +93,7 @@ class OpenWrt(Package):
         self.profile = profile
         self.config = config
         self.extraConfig = extraConfig
+        self.buildEnv = buildEnv
         feeds = validator.validate(
             list(feeds), "feeds", list, item=Feed, error=TypeError
         )
@@ -189,6 +192,10 @@ class OpenWrt(Package):
                     "准备源码",
                     "更新/安装Feeds",
                     "配置",
+                    ConditionalSteps(
+                        when=self.has_build_env,
+                        steps=["准备构建工具链"],
+                    ),
                     "下载源码包",
                     "编译固件",
                     ConditionalSteps(
@@ -323,6 +330,9 @@ class OpenWrt(Package):
 
     def has_output(self) -> bool:
         return bool(self.output)
+
+    def has_build_env(self) -> bool:
+        return self.buildEnv is not None
 
     def needs_feeds(self) -> bool:
         return (
@@ -468,6 +478,16 @@ class OpenWrt(Package):
             )
 
         return [Step("generate config diff", diff)]
+
+    @build_step("准备构建工具链")
+    def _build_env_steps(self) -> list[Step]:
+        if self.buildEnv is None:
+            return []
+
+        def prepare(ctx: BuildCtx) -> BuildResult:
+            return self.buildEnv.prepare(ctx)
+
+        return [Step("prepare build toolchain", prepare)]
 
     @build_step("下载源码包")
     def _download_steps(self) -> list[Step]:
@@ -617,12 +637,16 @@ class OpenWrt(Package):
         self, ctx: BuildCtx, label: str, *args: str
     ) -> BuildResult:
         root = self._root(ctx, self.src)
+        env: Optional[dict[str, str]] = None
+        if self.buildEnv is not None:
+            env = self.buildEnv.env(ctx)
         proc = make_tools.run_make(
             root,
             *args,
             timeout=None,
             silent=False,
             forward_stdout=True,
+            env=env,
         )
         if proc.returncode != 0:
             return BuildResult.fatal(
@@ -714,6 +738,23 @@ class OpenWrt(Package):
             return BuildResult.success()
 
         return Step(f"check package target {pkg.name}", check)
+
+
+def _validate_build_env(build_env: Optional[object]) -> Optional[object]:
+    """Validate the optional build-environment hook.
+
+    The object must expose ``prepare(ctx) -> BuildResult`` and
+    ``env(ctx) -> dict[str, str]``; anything else is a recipe bug.
+    """
+    if build_env is None:
+        return None
+    prepare = getattr(build_env, "prepare", None)
+    env = getattr(build_env, "env", None)
+    if not callable(prepare) or not callable(env):
+        raise TypeError(
+            "buildEnv must provide callable prepare(ctx) and env(ctx)"
+        )
+    return build_env
 
 
 def validate_packages(

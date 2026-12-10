@@ -14,6 +14,7 @@ from lib.build import (
     ConditionalSteps,
 )
 from lib.executor import execute, execute_steps
+from lib.openwrt import target as target_module
 from lib.openwrt import (
     Feed,
     OpenWrt,
@@ -86,23 +87,99 @@ class OpenWrtDeclarationTests(unittest.TestCase):
         ):
             self.assertIn(name, config_target.target_steps)
         compile_target = firmware.getBuildTarget("编译")
-        self.assertEqual(
-            compile_target.target_steps[:5],
-            [
-                "准备源码",
-                "更新/安装Feeds",
-                "配置",
-                "下载源码包",
-                "编译固件",
-            ],
-        )
-        self.assertIsInstance(
-            compile_target.target_steps[5], ConditionalSteps
-        )
+        entries = compile_target.target_steps
+        self.assertEqual(entries[:3], ["准备源码", "更新/安装Feeds", "配置"])
+        toolchain = entries[3]
+        self.assertIsInstance(toolchain, ConditionalSteps)
+        self.assertEqual(toolchain.steps, ["准备构建工具链"])
+        self.assertEqual(entries[4:6], ["下载源码包", "编译固件"])
+        self.assertIsInstance(entries[6], ConditionalSteps)
         self.assertEqual(
             firmware.default_buildtarget().target_name,
             "编译",
         )
+
+    def _build_env(self):
+        class FakeEnv:
+            def __init__(self):
+                self.prepared = 0
+
+            def prepare(self, ctx):
+                self.prepared += 1
+                return BUILD_SUCCESS
+
+            def env(self, ctx):
+                return {"HONK_ENV": "1", "PATH": "/opt/honk/bin"}
+
+        return FakeEnv()
+
+    def _firmware_with_env(self, build_env):
+        return OpenWrt(
+            PackageSourceCode().fetchFromGithub(
+                owner="openwrt", repo="openwrt", dest="openwrt",
+                rev="deadbeef",
+            ),
+            target="x86",
+            subtarget="64",
+            profile="Generic",
+            buildEnv=build_env,
+        )
+
+    def test_build_env_requires_prepare_and_env(self):
+        with self.assertRaises(TypeError):
+            self._firmware_with_env(object())
+
+    def test_build_env_step_runs_before_download(self):
+        env = self._build_env()
+        firmware = self._firmware_with_env(env)
+        self.assertTrue(firmware.has_build_env())
+
+        plan = firmware.getBuildPlan(["编译"])
+        descriptions = [
+            step.description
+            for entry in plan
+            for step in entry.iter_steps()
+        ]
+        self.assertIn("prepare build toolchain", descriptions)
+        self.assertLess(
+            descriptions.index("prepare build toolchain"),
+            descriptions.index(f"make download -j {firmware.jobs}"),
+        )
+
+    def test_make_receives_build_env(self):
+        env = self._build_env()
+        firmware = self._firmware_with_env(env)
+        ctx = BuildCtx(self.tmp)
+
+        captured = {}
+
+        def fake_run_make(root, *args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            return subprocess.CompletedProcess(["make"], 0, "", "")
+
+        with mock.patch.object(
+            target_module.make_tools, "run_make", fake_run_make
+        ):
+            result = firmware._run_make_step(ctx, "make test", "test")
+
+        self.assertEqual(result.result, BUILD_SUCCESS)
+        self.assertEqual(captured["env"]["HONK_ENV"], "1")
+
+    def test_no_build_env_keeps_make_env_none(self):
+        firmware = make_openwrt([])
+        self.assertFalse(firmware.has_build_env())
+        ctx = BuildCtx(self.tmp)
+        captured = {}
+
+        def fake_run_make(root, *args, **kwargs):
+            captured["env"] = kwargs.get("env")
+            return subprocess.CompletedProcess(["make"], 0, "", "")
+
+        with mock.patch.object(
+            target_module.make_tools, "run_make", fake_run_make
+        ):
+            firmware._run_make_step(ctx, "make test", "test")
+        self.assertIsNone(captured["env"])
 
     def test_feed_source_steps_are_scoped_to_the_checkout(self):
         mods = os.path.join(self.tmp, "feed-mods")

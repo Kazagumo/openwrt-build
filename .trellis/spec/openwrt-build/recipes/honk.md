@@ -92,6 +92,37 @@ output of the failing command to `.build/logs/<name>.log` and appends the path t
 the error. Keep that for any long-running build step; the default 800-character
 tail truncation is not enough for C/C++ compile errors.
 
+## In-Tree Build (daeuniverse feed)
+
+The Airpi recipe installs `luci-app-honk` from the `daeuniverse` feed, whose
+`honk` package **compiles honk-core inside the OpenWrt tree** via
+`honk/build.sh`.  That script:
+
+- needs `cargo`, `rustc`, `rustup`, `bpf-linker` on `PATH`, with the toolchains
+  pinned by the honk checkout's own `rust-toolchain.toml` files;
+- compiles with OpenWrt's `TARGET_CROSS` gcc/g++, wrapping them only to drop
+  CMake's `--target` flags — **Zig is not involved**;
+- links dynamically (`-C link-self-contained=no -C target-feature=-crt-static`)
+  against OpenWrt musl, and rejects `libsystemd` dependencies;
+- fetches the doona archive at build time for `native-ui`.
+
+`honk/rustenv.py` provides that environment without touching the OpenWrt tree;
+the recipe only declares it (`airpi_ap3000m.py:16-21`):
+
+```python
+HonkRustEnv(source=lambda ctx: os.path.join(
+    ctx.getBuildDir(), "op", "feeds", "daeuniverse", "honk", "src"))
+```
+
+`OpenWrt(buildEnv=...)` adds the `准备构建工具链` step (before `下载源码包`) and
+passes `buildEnv.env(ctx)` into every `make` (`lib/openwrt/target.py:636-653`).
+Everything lands in `.build/tools/honk-rust`, and reruns skip existing
+toolchains, targets and bpf-linker.
+
+Pins that live in `honk/rustenv.py`: rustup `1.28.2` (+ per-host sha256),
+`bpf-linker` `0.11.0`.  Pins that come from the honk checkout: both toolchain
+channels and the doona version.
+
 ## CI
 
 `.github/workflows/honk-core.yml`:

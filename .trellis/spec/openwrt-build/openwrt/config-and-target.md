@@ -25,6 +25,21 @@ Ordering constraints worth preserving:
 `_root(ctx, self.src)` (`:252-257`) is the only way to locate the OpenWrt tree.
 Never build the path from `ctx.getBuildDir()` directly in a step.
 
+## Build Environment Hook
+
+`OpenWrt(buildEnv=...)` accepts an optional object exposing
+`prepare(ctx) -> BuildResult` and `env(ctx) -> dict[str, str]`
+(`_validate_build_env`, `lib/openwrt/target.py:743-758`).  When set:
+
+- `编译` gains the conditional step `准备构建工具链` before `下载源码包`
+  (`has_build_env`, `:190-202`);
+- `_run_make_step` passes `env=buildEnv.env(ctx)` to `make`
+  (`:636-653`), so every recipe-visible `make` sees the same environment.
+
+The object must return a **complete** environment (`os.environ` copy plus its
+additions); `lib/tools/make.py` hands it straight to `subprocess.run`.
+Recipes without `buildEnv` keep `env=None` and today's behaviour.
+
 ## Seed Configuration
 
 `config=PackageSourceCode()` is staged into `.build/config` and picked from

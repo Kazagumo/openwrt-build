@@ -51,7 +51,7 @@ OpenWrt currently declares:
 | `准备源码` | 获取源码、校验目标、config 源、override 包暂存 |
 | `更新/安装Feeds` | feeds 写入/更新/源码修改/安装、本地包、包索引与校验 |
 | `配置` | seed 重命名、配置生成、`make defconfig`、校验、diff |
-| `编译` | `准备源码` + `更新/安装Feeds` + `配置` + `make download -j` + `make -j` + 可选 `bin` 输出链接 |
+| `编译` | `准备源码` + `更新/安装Feeds` + `配置` + 可选 `准备构建工具链` + `make download -j` + `make -j` + 可选 `bin` 输出链接 |
 
 - The default target is the last declared one (`编译`).
 - `--target/-t` selects a target explicitly.
@@ -224,6 +224,51 @@ feeds=(
   one failure so an invalid name cannot silently leave a feed partially
   installed.
 
+## In-tree honk build (Rust toolchain)
+
+The Airpi recipe compiles `honk` **inside the OpenWrt tree**: the `daeuniverse`
+feed's `honk/build.sh` runs during `make`, using OpenWrt's own gcc/g++ plus a
+Rust toolchain.  That toolchain is not assumed to exist on the host — the
+recipe prepares it:
+
+The recipe only declares it; the logic lives in `honk/rustenv.py`:
+
+```python
+from honk.rustenv import HonkRustEnv
+
+honk_rust_env = HonkRustEnv(
+    source=lambda ctx: os.path.join(
+        ctx.getBuildDir(), "op", "feeds", "daeuniverse", "honk", "src"
+    ),
+    rust_target="aarch64-unknown-linux-musl",
+)
+
+firmware = OpenWrt(..., buildEnv=honk_rust_env)
+```
+
+`OpenWrt(buildEnv=...)` adds a `准备构建工具链` step before `下载源码包` and
+passes `buildEnv.env(ctx)` to every `make` invocation.
+
+What `HonkRustEnv.prepare` installs under `.build/tools/honk-rust`:
+
+| Item | Pin |
+|------|-----|
+| rustup | `1.28.2` (`x86_64`/`aarch64` linux-musl, sha256 verified) |
+| stable toolchain | channel from `<honk-src>/rust-toolchain.toml` |
+| eBPF nightly + `rust-src`/`llvm-tools` | channel from `crates/honk-ebpf/rust-toolchain.toml` |
+| target std | `aarch64-unknown-linux-musl` (constructor argument) |
+| `bpf-linker` | `0.11.0`, sha256 verified on x86_64 Linux hosts |
+
+Notes:
+
+- Channels are read from the honk checkout, so bumping honk also bumps the
+  toolchains; rustup and bpf-linker stay pinned here.
+- Reruns are offline: existing rustup/toolchains/targets/bpf-linker are reused.
+- Zig is **not** needed in-tree: `build.sh` wraps OpenWrt's `TARGET_CROSS`
+  gcc/g++ itself. `honk/honk.py` keeps using Zig/SDK for standalone artifacts.
+- The Rust-using steps still need network (crates.io and the doona archive that
+  `build.sh` fetches); `CARGO_HOME` lives under `.build/tools/honk-rust/cargo`.
+
 ## Local override packages
 
 `override=True` on a local package does not delete core sources. Instead the
@@ -344,6 +389,11 @@ lib/
     ├── package.py           # OpenWrtPackage, FeedPackages
     ├── feeds.py             # Feed, Feeds, PackageIndex
     └── config.py            # seed, .config generation, make defconfig, diff
+
+honk/
+├── honk.py                  # out-of-tree honk-core build (OpenWrt SDK + Zig)
+├── rustenv.py               # in-tree Rust toolchain for daeuniverse's build.sh
+└── Makefile                 # local honk package Makefile (prebuilt-binary form)
 ```
 
 ## Known limitations

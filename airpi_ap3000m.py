@@ -5,11 +5,20 @@
 """
 
 import os
-import sys
 
 from lib.executor import callBuildTarget
 from lib.openwrt import Feed, OpenWrt, OpenWrtPackage
 from lib.package import PackageSourceCode
+from honk.rustenv import HonkRustEnv
+
+# honk is compiled in-tree by the daeuniverse feed's build.sh; this declaration
+# prepares the Rust toolchain it expects and feeds it to every `make` below.
+honk_rust_env = HonkRustEnv(
+    source=lambda ctx: os.path.join(
+        ctx.getBuildDir(), "op", "feeds", "daeuniverse", "honk", "src"
+    ),
+    rust_target="aarch64-unknown-linux-musl",
+)
 
 kernel_config = """
 # language
@@ -50,6 +59,7 @@ firmware = OpenWrt(
         url = "https://raw.githubusercontent.com/chasey-dev/immortalwrt-mt798x-rebase/refs/heads/25.12/defconfig/mt7981-ax3000.config"
     ),
     extraConfig = kernel_config,
+    buildEnv = honk_rust_env,
     feeds = (
         Feed(
             name = "packages",
@@ -196,4 +206,5 @@ firmware = OpenWrt(
     ),
 )
 
-callBuildTarget(firmware)
+if __name__ == "__main__":
+    raise SystemExit(callBuildTarget(firmware))
