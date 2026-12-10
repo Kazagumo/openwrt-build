@@ -264,6 +264,8 @@ Notes:
 - Channels are read from the honk checkout, so bumping honk also bumps the
   toolchains; rustup and bpf-linker stay pinned here.
 - Reruns are offline: existing rustup/toolchains/targets/bpf-linker are reused.
+- A rustup built for another host (for example a musl build left over on a
+  glibc machine) is replaced automatically; the Cargo registry cache is kept.
 - Zig is **not** needed in-tree: `build.sh` wraps OpenWrt's `TARGET_CROSS`
   gcc/g++ itself. `honk/honk.py` keeps using Zig/SDK for standalone artifacts.
 - The Rust-using steps still need network (crates.io and the doona archive that

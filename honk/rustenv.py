@@ -243,11 +243,51 @@ class HonkRustEnv:
 
         return self._verify(ctx, stable, nightly)
 
-    def _install_rustup(self, ctx: BuildCtx) -> BuildResult:
-        rustup = self._rustup(ctx)
-        if os.path.isfile(rustup):
-            return BuildResult.success()
+    def _rustup_host(self, ctx: BuildCtx) -> str:
+        """Return the host triple the installed rustup was built for."""
+        proc = run_tools.run(
+            [self._rustup(ctx), "show"],
+            env=self.env(ctx),
+            timeout=self.query_timeout,
+            operation="rustup show",
+        )
+        if proc.returncode != 0:
+            return ""
+        for line in proc.stdout.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Default host:"):
+                return stripped.split(":", 1)[1].strip()
+        return ""
 
+    def _reset_rustup(self, ctx: BuildCtx) -> BuildResult:
+        """Drop a rustup built for another host, keeping the crate caches.
+
+        ``cargo/registry`` and ``cargo/git`` are the expensive parts and are
+        host independent; only ``cargo/bin`` and the rustup home go away.
+        """
+        paths = (
+            os.path.join(self._cargo_home(ctx), "bin"),
+            self._rustup_home(ctx),
+        )
+        for path in paths:
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                elif os.path.lexists(path):
+                    os.unlink(path)
+            except OSError as exc:
+                return BuildResult.fatal(
+                    f"cannot replace the existing rustup at {path}: {exc}"
+                )
+        try:
+            os.makedirs(self._rustup_home(ctx), exist_ok=True)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot create {self._rustup_home(ctx)}: {exc}"
+            )
+        return BuildResult.success()
+
+    def _install_rustup(self, ctx: BuildCtx) -> BuildResult:
         try:
             host = host_rustup_triple()
         except ValueError as exc:
@@ -257,6 +297,21 @@ class HonkRustEnv:
             return BuildResult.fatal(
                 f"no pinned rustup-init for build host {host}"
             )
+
+        rustup = self._rustup(ctx)
+        if os.path.isfile(rustup):
+            current = self._rustup_host(ctx)
+            if current == host:
+                return BuildResult.success()
+            log.warning(
+                "rustup at %s was built for %s, replacing it with the %s build",
+                rustup,
+                current or "an unknown host",
+                host,
+            )
+            result = self._reset_rustup(ctx)
+            if result.result != BUILD_SUCCESS:
+                return result
 
         binary = os.path.join(self._bin_dir(ctx), "rustup-init")
         url = (
@@ -294,6 +349,11 @@ class HonkRustEnv:
         if not os.path.isfile(self._rustup(ctx)):
             return BuildResult.fatal(
                 f"rustup was not installed at {self._rustup(ctx)}"
+            )
+        installed_host = self._rustup_host(ctx)
+        if installed_host != host:
+            return BuildResult.fatal(
+                f"rustup was installed for {installed_host!r}, expected {host!r}"
             )
         return BuildResult.success()
 
@@ -497,19 +557,20 @@ class HonkRustEnv:
     ) -> BuildResult:
         env = self.env(ctx)
         for channel in (stable, nightly):
+            try:
+                toolchain = self.expected_toolchain(channel)
+            except ValueError as exc:
+                return BuildResult.fatal(str(exc))
+            operation = f"rustc +{toolchain} --version"
             proc = run_tools.run(
-                ["rustc", f"+{channel}", "--version"],
+                ["rustc", f"+{toolchain}", "--version"],
                 env=env,
                 timeout=self.query_timeout,
-                operation=f"rustc +{channel} --version",
+                operation=operation,
             )
             if proc.returncode != 0:
                 return BuildResult.fatal(
-                    run_tools.error_detail(
-                        proc,
-                        f"rustc +{channel} --version",
-                        program="rustc",
-                    )
+                    run_tools.error_detail(proc, operation, program="rustc")
                 )
         proc = run_tools.run(
             ["bpf-linker", "--version"],

@@ -15,9 +15,16 @@ from honk import rustenv as rustenv_module
 from honk.rustenv import HonkRustEnv
 
 
+HOST = "x86_64-unknown-linux-gnu"
+
+
 def fake_run(args, **kwargs):
     """Return success for every command, creating rustup when installed."""
     command = list(args)
+    if command and command[0].endswith("rustup") and command[1:] == ["show"]:
+        return subprocess.CompletedProcess(
+            command, 0, f"Default host: {HOST}\n", ""
+        )
     if command and command[0].endswith("rustup-init"):
         env = kwargs.get("env") or {}
         rustup = os.path.join(env["CARGO_HOME"], "bin", "rustup")
@@ -252,6 +259,70 @@ class HonkRustEnvTests(unittest.TestCase):
         self.assertTrue(
             any("nightly-2026-10-20" in line for line in joined),
             joined,
+        )
+
+    def test_wrong_host_rustup_is_replaced_and_caches_kept(self):
+        self._make_installed()
+        registry = os.path.join(self._install_root(), "cargo", "registry")
+        os.makedirs(registry)
+        with open(os.path.join(registry, "keep"), "w", encoding="utf-8") as handle:
+            handle.write("cache\n")
+
+        hosts = iter(["x86_64-unknown-linux-musl", HOST])
+        with mock.patch.object(
+            rustenv_module.shutil, "which", return_value="/usr/bin/tool"
+        ), mock.patch.object(
+            rustenv_module, "host_rustup_triple", return_value=HOST
+        ), mock.patch.object(
+            rustenv_module, "download_file", wraps=self._fake_download
+        ) as download, mock.patch.object(
+            rustenv_module.run_tools, "run", side_effect=fake_run
+        ), mock.patch.object(
+            HonkRustEnv, "_rustup_host", side_effect=lambda ctx: next(hosts)
+        ), mock.patch.object(
+            HonkRustEnv, "_installed_toolchains", return_value=()
+        ):
+            result = self.env.prepare(self.ctx)
+
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        download.assert_called()          # rustup-init was fetched again
+        self.assertTrue(
+            os.path.isfile(os.path.join(registry, "keep")),
+            "the Cargo registry cache must survive the rustup replacement",
+        )
+
+    def test_verify_uses_the_full_toolchain_name(self):
+        seen = []
+
+        def recording_run(args, **kwargs):
+            seen.append(list(args))
+            return fake_run(args, **kwargs)
+
+        self._make_installed()
+        with mock.patch.object(
+            rustenv_module.shutil, "which", return_value="/usr/bin/tool"
+        ), mock.patch.object(
+            rustenv_module, "host_rustup_triple", return_value=HOST
+        ), mock.patch.object(
+            rustenv_module, "download_file"
+        ), mock.patch.object(
+            rustenv_module.run_tools, "run", side_effect=recording_run
+        ), mock.patch.object(
+            HonkRustEnv, "_installed_toolchains",
+            return_value=(
+                f"1.100.0-{HOST}", f"nightly-2026-10-20-{HOST}",
+            ),
+        ):
+            result = self.env.prepare(self.ctx)
+
+        self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+        versions = [
+            args for args in seen
+            if args[:1] == ["rustc"] and args[-1] == "--version"
+        ]
+        self.assertIn(["rustc", f"+1.100.0-{HOST}", "--version"], versions)
+        self.assertIn(
+            ["rustc", f"+nightly-2026-10-20-{HOST}", "--version"], versions
         )
 
     def _fake_download(self, url, dest, *, sha256=""):

@@ -119,6 +119,14 @@ passes `buildEnv.env(ctx)` into every `make` (`lib/openwrt/target.py:636-653`).
 Everything lands in `.build/tools/honk-rust`, and reruns skip existing
 toolchains, targets and bpf-linker.
 
+An existing rustup built for another host is replaced: `prepare` compares
+`rustup show`'s `Default host` with `host_rustup_triple()` and, on a mismatch,
+drops `cargo/bin` and the rustup home (the `cargo/registry` cache survives)
+before installing the correct build. Without that, a machine that once got the
+musl build keeps installing musl-host toolchains and `rustc` dies with
+`_Unwind_*` relocation errors. Verification calls `rustc
++<channel>-<host> --version` so the check cannot fall back to the wrong host.
+
 Pins that live in `honk/rustenv.py`: rustup `1.28.2` (+ per-host sha256,
 gnu build on glibc hosts and musl build on musl hosts), `bpf-linker` `0.11.0`
 (always the static musl asset).  `host_rustup_triple()` reads
