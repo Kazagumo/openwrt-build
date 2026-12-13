@@ -270,6 +270,11 @@ Notes:
   gcc/g++ itself. `honk/honk.py` keeps using Zig/SDK for standalone artifacts.
 - The Rust-using steps still need network (crates.io and the doona archive that
   `build.sh` fetches); `CARGO_HOME` lives under `.build/tools/honk-rust/cargo`.
+- The firmware kernel must carry BTF: honk reads `/sys/kernel/btf/vmlinux`
+  (fallback `/usr/lib/debug/boot/vmlinux`), so `extraConfig` sets
+  `CONFIG_KERNEL_DEBUG_INFO=y`, `CONFIG_KERNEL_DEBUG_INFO_REDUCED=n` and
+  `CONFIG_KERNEL_DEBUG_INFO_BTF=y`. `vmlinux-btf-builtin` is only an empty
+  stand-in for the detached `vmlinux-btf` package on such a kernel.
 
 ## Local override packages
 

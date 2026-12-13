@@ -92,6 +92,32 @@ output of the failing command to `.build/logs/<name>.log` and appends the path t
 the error. Keep that for any long-running build step; the default 800-character
 tail truncation is not enough for C/C++ compile errors.
 
+## Kernel BTF
+
+honk-core resolves CO-RE relocations at startup from
+`/sys/kernel/btf/vmlinux`, falling back to `/usr/lib/debug/boot/vmlinux`
+(`crates/honk-core/src/ebpf/real/btf.rs:9-11`).  A kernel built without BTF has
+neither file and honk refuses to start.
+
+The recipe must therefore set, in `extraConfig`:
+
+```text
+CONFIG_KERNEL_DEBUG_INFO=y
+CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+CONFIG_KERNEL_DEBUG_INFO_BTF=y
+```
+
+`KERNEL_DEBUG_INFO_BTF` depends on the first two, selects `DWARVES` (the host
+`pahole` tool built by `tools/dwarves`) and only defaults to `y` for a
+`BUILDBOT` build, so it has to be explicit.  OpenWrt's generic
+`config-6.12` ships `# CONFIG_DEBUG_INFO_BTF is not set`.
+
+`vmlinux-btf-builtin` (installed by the Airpi recipe) is an **empty** package
+that only satisfies the `@vmlinux-btf` dependency for kernels carrying their
+own BTF; it installs no blob.  The real `vmlinux-btf` package ships a detached
+blob built by daeuniverse's workflow and is pinned to one exact kernel, so it
+does not fit a self-built kernel.
+
 ## In-Tree Build (daeuniverse feed)
 
 The Airpi recipe installs `luci-app-honk` from the `daeuniverse` feed, whose

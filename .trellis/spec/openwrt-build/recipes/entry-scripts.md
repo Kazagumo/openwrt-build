@@ -63,11 +63,11 @@ for these constants.
 | override a core package | `OpenWrtPackage(name, path=..., override=True)` |
 | extra kernel/config symbols | `extraConfig=` (appended verbatim, then validated) |
 
-`airpi_ap3000m.py:23-36` keeps long kernel config in a module-level string and
+`airpi_ap3000m.py:23-40` keeps long kernel config in a module-level string and
 passes it as `extraConfig=`; that is the expected style for multi-line verbatim
-config. `:38-204` is then a single `OpenWrt(...)` declaration, including feeds
-that carry their own source (`:84-95`) and the toolchain hook
-`buildEnv=honk_rust_env` (`:62`).
+config. `:42-208` is then a single `OpenWrt(...)` declaration, including feeds
+that carry their own source (`:88-99`) and the toolchain hook
+`buildEnv=honk_rust_env` (`:66`).
 
 A recipe is descriptive: no classes, no helper functions. Anything that needs
 logic lives in a module (`honk/rustenv.py`, `lib/...`) and the recipe only
