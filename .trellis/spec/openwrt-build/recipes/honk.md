@@ -81,9 +81,33 @@ exactly (no newline), otherwise it shells out to `cargo +<nightly>` mid-build.
 
 ## Features
 
-`HONK_FEATURES = "clash-api,ebpf,rprx,native-api,jemalloc"` (`:64`) is passed
-with `--no-default-features`, so the set is exact. `native-ui` is deliberately
-absent: it would require the doona release and an extra fetch.
+`HONK_FEATURES = "clash-api,ebpf,rprx,native-api,jemalloc"` (the library
+default) is passed with `--no-default-features`, so the set is exact.
+`build-honk.py` overrides it with
+`clash-api,ebpf,rprx,native-ui,jemalloc` for the CI artifact, i.e. the doona
+dashboard is embedded there.
+
+`native-ui` needs `HONK_DOONA_DIR`: `honk-core/build.rs` reads it and the
+`<dir>-lite` sibling at build time. The `安装Doona UI` step
+(`HonkBuilder._install_doona`) handles it:
+
+- pins come from the honk checkout's `.github/ci/pins.env`
+  (`DOONA_VERSION`, `DOONA_SHA256`, `DOONA_LITE_SHA256`) — the same values
+  upstream's `ci/fetch-doona.sh` uses;
+- both `doona-<version>.tar.gz` and `doona-lite-<version>.tar.gz` are
+  downloaded with sha256 verification and extracted with
+  `lib/tools/archive.extract_archive`, then unpacked as
+  `.build/tools/doona` and `.build/tools/doona-lite`;
+- `fonts/` is dropped (shipped separately, never embedded) and `index.html`
+  must exist in both editions;
+- `.build/tools/.doona-version` records the version, so reruns skip the
+  download;
+- `_install_doona` records `HONK_DOONA_DIR` in the builder's `_env` dictionary
+  (both on the fresh and the cached path), and `_build_core` simply merges
+  `self._env` into the cargo environment. Preparation steps therefore
+  contribute variables without `_build_core` knowing which feature needed
+  them; running `编译honk-core` without the toolchain target surfaces honk's
+  own `build.rs` diagnostic instead.
 
 ## Failure Reporting
 

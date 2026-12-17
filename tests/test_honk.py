@@ -1,13 +1,16 @@
 import os
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from lib.build import BUILD_FATAL, BuildCtx
+from lib.build import BUILD_FATAL, BUILD_SUCCESS, BuildCtx, BuildResult
+from honk import honk as honk_module
 from honk.honk import HonkBuilder
 
 
@@ -202,6 +205,167 @@ class HonkBuilderTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(log_path))
             with open(log_path, encoding="utf-8") as handle:
                 self.assertIn("boom", handle.read())
+
+    def _doona_builder(self, features="clash-api,ebpf,rprx,native-ui"):
+        return make_builder(features=features)
+
+    def _make_doona_release(self, path, edition):
+        """Write a doona-style tar.gz with index.html, assets and fonts."""
+        with tempfile.TemporaryDirectory() as staging:
+            root = os.path.join(staging, "content")
+            os.makedirs(os.path.join(root, "assets"))
+            with open(os.path.join(root, "index.html"), "w") as handle:
+                handle.write("<html></html>\n")
+            with open(
+                os.path.join(root, "assets", "app.abc123.js"), "w"
+            ) as handle:
+                handle.write("console.log(1)\n")
+            os.makedirs(os.path.join(root, "fonts"))
+            with open(os.path.join(root, "fonts", "x.woff2"), "wb") as handle:
+                handle.write(b"font")
+            with tarfile.open(path, "w:gz") as archive:
+                for entry in os.listdir(root):
+                    archive.add(os.path.join(root, entry), arcname=entry)
+
+    def _doona_pins(self, workspace, version="0.1.0-rc.7"):
+        builder = self._doona_builder()
+        ctx = BuildCtx(workspace)
+        pins = os.path.join(
+            builder._honk_src_root(ctx), ".github", "ci", "pins.env"
+        )
+        os.makedirs(os.path.dirname(pins), exist_ok=True)
+        with open(pins, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"DOONA_VERSION={version}\n"
+                "DOONA_SHA256=aa\n"
+                "DOONA_LITE_SHA256=bb\n"
+            )
+        return builder
+
+    def test_needs_doona_detection(self):
+        self.assertTrue(
+            make_builder(features="clash-api,ebpf,native-ui").needs_doona()
+        )
+        self.assertTrue(
+            make_builder(features="native-ui, ebpf").needs_doona()
+        )
+        self.assertFalse(
+            make_builder(features="clash-api,ebpf,native-api").needs_doona()
+        )
+
+    def test_doona_step_only_for_native_ui(self):
+        with_ui = self._doona_builder()
+        plan = with_ui.getBuildPlan(["安装工具链"])
+        descriptions = [
+            step.description
+            for entry in plan
+            for step in entry.iter_steps()
+        ]
+        self.assertIn("download pinned doona releases", descriptions)
+
+        without = make_builder()
+        plan = without.getBuildPlan(["安装工具链"])
+        descriptions = [
+            step.description
+            for entry in plan
+            for step in entry.iter_steps()
+        ]
+        self.assertNotIn("download pinned doona releases", descriptions)
+
+    def test_install_doona_downloads_and_skips_on_rerun(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = self._doona_pins(workspace)
+            ctx = BuildCtx(workspace)
+            releases = os.path.join(workspace, "releases")
+            os.makedirs(releases)
+            for edition in ("doona", "doona-lite"):
+                self._make_doona_release(
+                    os.path.join(releases, f"{edition}.tar.gz"), edition
+                )
+
+            def fake_download(url, dest, *, sha256=""):
+                edition = "doona-lite" if "doona-lite-" in url else "doona"
+                with open(os.path.join(releases, f"{edition}.tar.gz"), "rb") as src, \
+                        open(dest, "wb") as out:
+                    out.write(src.read())
+                return BuildResult.success()
+
+            with mock.patch.object(
+                honk_module, "download_file", side_effect=fake_download
+            ) as download:
+                result = builder._install_doona(ctx)
+                self.assertEqual(result.result, BUILD_SUCCESS, result.fail_msg)
+                self.assertEqual(download.call_count, 2)
+
+                doona = builder._doona_dir(ctx)
+                lite = doona + "-lite"
+                self.assertTrue(os.path.isfile(os.path.join(doona, "index.html")))
+                self.assertTrue(os.path.isfile(os.path.join(lite, "index.html")))
+                self.assertFalse(os.path.exists(os.path.join(doona, "fonts")))
+                self.assertTrue(
+                    os.path.isfile(
+                        os.path.join(builder._tools_root(ctx), ".doona-version")
+                    )
+                )
+
+                self.assertEqual(builder._env["HONK_DOONA_DIR"], doona)
+
+                download.reset_mock()
+                second = builder._install_doona(ctx)
+                self.assertEqual(second.result, BUILD_SUCCESS, second.fail_msg)
+                download.assert_not_called()
+                # The cached path records the variable as well.
+                self.assertEqual(builder._env["HONK_DOONA_DIR"], doona)
+
+    def test_install_doona_requires_pins(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_builder(features="native-ui")
+            ctx = BuildCtx(workspace)
+            result = builder._install_doona(ctx)
+            self.assertEqual(result.result, BUILD_FATAL)
+            self.assertIn("pins.env", result.fail_msg)
+
+    def _core_patches(self, builder):
+        captured = {}
+
+        def fake_run(description, args, *, env=None, **kwargs):
+            captured["env"] = env
+            return BuildResult.success()
+
+        return (
+            captured,
+            mock.patch.object(
+                builder, "_ensure_unwind_library",
+                return_value=BuildResult.success(),
+            ),
+            mock.patch.object(
+                builder, "_sdk_env", return_value={"PATH": "/usr/bin"}
+            ),
+            mock.patch.object(builder, "_run_command", side_effect=fake_run),
+        )
+
+    def test_build_core_merges_collected_env(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = self._doona_builder()
+            ctx = BuildCtx(workspace)
+            builder._env["HONK_DOONA_DIR"] = "/tmp/doona"
+            captured, unwind, sdk, run = self._core_patches(builder)
+            with unwind, sdk, run:
+                result = builder._build_core(ctx)
+
+            self.assertEqual(result.result, BUILD_SUCCESS)
+            self.assertEqual(captured["env"]["HONK_DOONA_DIR"], "/tmp/doona")
+
+    def test_build_core_passes_no_doona_env_by_default(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            builder = make_builder()
+            ctx = BuildCtx(workspace)
+            captured, unwind, sdk, run = self._core_patches(builder)
+            with unwind, sdk, run:
+                result = builder._build_core(ctx)
+
+            self.assertEqual(result.result, BUILD_SUCCESS)
+            self.assertNotIn("HONK_DOONA_DIR", captured["env"])
 
     def test_unwind_library_is_provided(self):
         with tempfile.TemporaryDirectory() as workspace:

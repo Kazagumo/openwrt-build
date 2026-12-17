@@ -270,6 +270,11 @@ Notes:
   gcc/g++ itself. `honk/honk.py` keeps using Zig/SDK for standalone artifacts.
 - The Rust-using steps still need network (crates.io and the doona archive that
   `build.sh` fetches); `CARGO_HOME` lives under `.build/tools/honk-rust/cargo`.
+- The standalone `build-honk.py` artifact enables `native-ui`, so its
+  `安装Doona UI` step fetches both pinned doona releases (sha256 verified) into
+  `.build/tools/doona` and `.build/tools/doona-lite` and records
+  `HONK_DOONA_DIR` in the builder's `_env`; `_build_core` merges `_env` into
+  every cargo invocation.
 - The firmware kernel must carry BTF: honk reads `/sys/kernel/btf/vmlinux`
   (fallback `/usr/lib/debug/boot/vmlinux`), so `extraConfig` sets
   `CONFIG_KERNEL_DEBUG_INFO=y`, `CONFIG_KERNEL_DEBUG_INFO_REDUCED=n` and

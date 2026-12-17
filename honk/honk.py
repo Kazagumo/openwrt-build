@@ -50,6 +50,7 @@ from lib.build import (
 from lib.executor import callBuildTarget
 from lib.package import Package, PackageSourceCode
 from lib.tools import run as run_tools
+from lib.tools.archive import extract_archive
 from lib.tools.download import download_file
 
 log = logging.getLogger("openwrt-build")
@@ -197,6 +198,9 @@ class HonkBuilder(Package):
         self.openwrt_honk_dir = openwrt_honk_dir
         self.honk_src_dir = honk_src_dir
         self.features = features
+        # Environment entries contributed by preparation steps (for example
+        # HONK_DOONA_DIR from 安装Doona UI).  _build_core merges them as is.
+        self._env: dict[str, str] = {}
         self.arch_targets = targets
         self.required_tools = tuple(required_tools)
         self.build_timeout = build_timeout
@@ -214,6 +218,10 @@ class HonkBuilder(Package):
                     "安装SDK工具链",
                     "安装Rust工具链",
                     "安装bpf-linker",
+                    ConditionalSteps(
+                        when=self.needs_doona,
+                        steps=["安装Doona UI"],
+                    ),
                 ],
             ),
             BuildTarget(
@@ -244,6 +252,12 @@ class HonkBuilder(Package):
 
     def has_output(self) -> bool:
         return self.output is not None
+
+    def needs_doona(self) -> bool:
+        """True when the feature set embeds the doona dashboard."""
+        return "native-ui" in {
+            part.strip() for part in self.features.split(",") if part.strip()
+        }
 
     # -- helpers -------------------------------------------------------
     @staticmethod
@@ -376,6 +390,10 @@ class HonkBuilder(Package):
     def _bpf_linker_bin(self, ctx) -> str:
         return os.path.join(self._tools_root(ctx), "bin")
 
+    def _doona_dir(self, ctx) -> str:
+        """Directory the ``native-ui`` feature embeds doona from."""
+        return os.path.join(self._tools_root(ctx), "doona")
+
     def _sdk_root(self, ctx) -> str:
         """Directory the SDK archive was extracted into."""
         return os.path.join(
@@ -454,6 +472,15 @@ class HonkBuilder(Package):
                 "download pinned bpf-linker",
                 self._install_bpf_linker,
                 scope=self._scope(self.honk_src_dir),
+            )
+        ]
+
+    @build_step("安装Doona UI")
+    def _install_doona_steps(self) -> list[Step]:
+        return [
+            Step(
+                "download pinned doona releases",
+                self._install_doona,
             )
         ]
 
@@ -932,6 +959,123 @@ class HonkBuilder(Package):
         log.info("bpf-linker %s -> %s", version, binary)
         return BuildResult.success()
 
+    def _install_doona(self, ctx) -> BuildResult:
+        """Fetch the doona dashboard pinned by the honk checkout.
+
+        ``native-ui`` embeds both editions at build time: build.rs reads
+        ``HONK_DOONA_DIR`` and its ``-lite`` sibling, so the releases are
+        unpacked next to each other under the tools directory.
+        """
+        pins_path = os.path.join(
+            self._honk_src_root(ctx), ".github", "ci", "pins.env"
+        )
+        try:
+            pins = self._read_env_file(pins_path)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot read {pins_path}: {exc}; run 准备源码 first"
+            )
+
+        version = pins.get("DOONA_VERSION", "")
+        if not version:
+            return BuildResult.fatal(
+                f"{pins_path} does not pin DOONA_VERSION"
+            )
+        checksums = {
+            "doona": pins.get("DOONA_SHA256", ""),
+            "doona-lite": pins.get("DOONA_LITE_SHA256", ""),
+        }
+        missing = [
+            edition for edition, value in checksums.items() if not value
+        ]
+        if missing:
+            return BuildResult.fatal(
+                f"{pins_path} does not pin a checksum for "
+                + ", ".join(missing)
+            )
+
+        tools = self._tools_root(ctx)
+        doona = self._doona_dir(ctx)
+        lite = doona + "-lite"
+        marker = os.path.join(tools, ".doona-version")
+        try:
+            os.makedirs(tools, exist_ok=True)
+        except OSError as exc:
+            return BuildResult.fatal(f"cannot create {tools}: {exc}")
+
+        installed = False
+        try:
+            with open(marker, "r", encoding="utf-8") as handle:
+                installed = handle.read().strip() == version
+        except OSError:
+            installed = False
+        if installed and all(
+            os.path.isfile(os.path.join(path, "index.html"))
+            for path in (doona, lite)
+        ):
+            log.info("doona %s already at %s", version, doona)
+            self._env["HONK_DOONA_DIR"] = doona
+            return BuildResult.success()
+
+        staging = os.path.join(tools, f".doona-{version}.extract")
+        try:
+            for path in (doona, lite, staging):
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                elif os.path.lexists(path):
+                    os.unlink(path)
+            os.makedirs(staging)
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot prepare the doona directory: {exc}"
+            )
+
+        for edition in ("doona", "doona-lite"):
+            url = (
+                "https://github.com/Zakkaus/doona/releases/download/"
+                f"v{version}/{edition}-{version}.tar.gz"
+            )
+            archive = os.path.join(tools, f"{edition}-{version}.tar.gz")
+            result = download_file(
+                url, archive, sha256=checksums[edition]
+            )
+            if result.result != BUILD_SUCCESS:
+                return result
+
+            extracted = os.path.join(staging, edition)
+            result = extract_archive(archive, extracted, kind="tar.gz")
+            if result.result != BUILD_SUCCESS:
+                return result
+
+            # The fonts ship as a separate package and are not embedded.
+            fonts = os.path.join(extracted, "fonts")
+            shutil.rmtree(fonts, ignore_errors=True)
+            if not os.path.isfile(os.path.join(extracted, "index.html")):
+                return BuildResult.fatal(
+                    f"{edition}-{version}.tar.gz has no index.html"
+                )
+            try:
+                shutil.move(extracted, doona if edition == "doona" else lite)
+                if os.path.lexists(archive):
+                    os.unlink(archive)
+            except OSError as exc:
+                return BuildResult.fatal(
+                    f"cannot install {edition} into {tools}: {exc}"
+                )
+
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            with open(marker, "w", encoding="utf-8") as handle:
+                handle.write(version + "\n")
+        except OSError as exc:
+            return BuildResult.fatal(
+                f"cannot record the doona version in {marker}: {exc}"
+            )
+
+        self._env["HONK_DOONA_DIR"] = doona
+        log.info("doona %s -> %s", version, doona)
+        return BuildResult.success()
+
     def _build_ebpf(self, ctx) -> BuildResult:
         return self._run_command(
             "cargo build eBPF",
@@ -1064,6 +1208,8 @@ class HonkBuilder(Package):
             env = self._sdk_env(ctx)
         except RuntimeError as exc:
             return BuildResult.fatal(str(exc))
+        
+        env.update(self._env)
 
         return self._run_command(
             f"cargo build honk-core ({self.arch})",
