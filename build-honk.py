@@ -40,6 +40,7 @@ def main() -> int:
         honk_src_dir="honk-src",
         output=None,
         arch=ARCH,
+        features="clash-api,ebpf,rprx,native-ui,jemalloc",
     )
     return callBuildTarget(honk)
 
